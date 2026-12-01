@@ -515,6 +515,15 @@ pub enum FetchOutcome {
     NoSkillAssigned,
     /// `status: "skills_disabled"` — the feature is off *on purpose*.
     SkillsDisabled,
+    /// `status: "awaiting_approval"` [seam v1.20] — a skill is assigned but has no
+    /// approved version in the assignment's project, so ENGRAM serves nothing.
+    /// A RESULT, handled like `NoSkillAssigned` for what is installed (nothing;
+    /// a refetch removes what is on disk) and for the requirement; it differs
+    /// only in what it announces: the ⚠️ receipt, and `awaiting approval: <name>`
+    /// as the refusing reason. ⚠️ Before v1.6.0 this status fell into
+    /// `unknown status` = a failed fetch, which on a refetch KEEPS the old skill
+    /// running (our review of v1.20, §1) -- the reason this variant exists.
+    AwaitingApproval { skill: String },
     /// Transport failure, or a coded error such as `[project_not_found]`.
     Failed(String),
 }
@@ -604,6 +613,19 @@ pub fn decide(
             }
         }
 
+        // Like `NoSkillAssigned`: nothing to install, and the project's setting
+        // decides whether the agent may work. Not announced when it may: an
+        // agent without a skill is not in trouble (guard 1 of the announcement).
+        FetchOutcome::AwaitingApproval { skill } => {
+            if require_assigned_skill {
+                HarnessAction::RefuseTasks {
+                    reason: format!("awaiting approval: {skill}"),
+                }
+            } else {
+                HarnessAction::StartNormally
+            }
+        }
+
         FetchOutcome::Failed(reason) => {
             if attempts < FETCH_MAX_ATTEMPTS {
                 HarnessAction::Retry {
@@ -669,7 +691,9 @@ pub fn requirement_field_missing(outcome: &FetchOutcome, observed: Option<bool>)
     observed.is_none()
         && matches!(
             outcome,
-            FetchOutcome::Assigned | FetchOutcome::NoSkillAssigned
+            FetchOutcome::Assigned
+                | FetchOutcome::NoSkillAssigned
+                | FetchOutcome::AwaitingApproval { .. }
         )
 }
 
@@ -986,6 +1010,22 @@ pub fn interpret_payload(text: &str) -> Fetched {
         // the requirement whatever is cached, so a value here could only
         // mislead a later reader into thinking it mattered.
         "skills_disabled" => Fetched::plain(FetchOutcome::SkillsDisabled),
+        // [seam v1.20] §1.3: carries `require_assigned_skill` (§1.4), and names
+        // the skill so the refusal can say which one waits on a decision.
+        "awaiting_approval" => {
+            let skill = value
+                .pointer("/skill/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("the assigned skill")
+                .to_string();
+            Fetched::result(
+                FetchOutcome::AwaitingApproval { skill },
+                require_assigned_skill,
+            )
+        }
+        "assigned" if served_version_not_approved(&value).is_some() => {
+            Fetched::failed(served_version_not_approved(&value).unwrap_or_default())
+        }
         "assigned" => match value.get("skill_md") {
             Some(raw) => match serde_json::from_value::<SkillMd>(raw.clone()) {
                 Ok(skill_md) => Fetched {
@@ -1002,6 +1042,35 @@ pub fn interpret_payload(text: &str) -> Fetched {
             None => Fetched::failed("status `assigned` carried no `skill_md`"),
         },
         other => Fetched::failed(format!("unknown status `{other}`")),
+    }
+}
+
+/// [seam v1.20] §1.2, C1 of Buzz v1.6.0: defence in depth, not the gate.
+///
+/// Under `approval.serving == "approved"` ENGRAM serves only the approved root,
+/// so `skill.version_id == approval.approved_version_id` always holds and a
+/// response where it does not is an ENGRAM defect. It is refused as a **failed
+/// fetch**: at startup degraded or refusing, on a refetch the last good skill
+/// (the last approved one) stays, with ⚠️. Under `"head"`, or with no `serving`
+/// at all (a server older than v1.20), nothing is checked: refusing there would
+/// stop every agent where nobody has approved anything.
+///
+/// ⚠️ **The root only.** The block carries no approved part set, so a wrongly
+/// served *part* passes this check; ENGRAM's own tests guard the parts.
+fn served_version_not_approved(value: &serde_json::Value) -> Option<String> {
+    let approval = value.get("approval")?;
+    if approval.get("serving").and_then(|v| v.as_str()) != Some("approved") {
+        return None;
+    }
+    let served = value.pointer("/skill/version_id").and_then(|v| v.as_str());
+    let approved = approval.get("approved_version_id").and_then(|v| v.as_str());
+    match (served, approved) {
+        (Some(s), Some(a)) if s == a => None,
+        (s, a) => Some(format!(
+            "served version not approved (skill.version_id {}, approval.approved_version_id {})",
+            s.unwrap_or("absent"),
+            a.unwrap_or("absent")
+        )),
     }
 }
 
@@ -1718,6 +1787,10 @@ pub enum RefetchAction {
     /// `no_skill_assigned`: **remove it.** A successful fetch saying the agent
     /// has no skill, which is what an unassign looks like.
     Remove,
+    /// `awaiting_approval` [v1.20]: remove it too -- the assignment changed and
+    /// nothing approved is served -- but receipt ⚠️, not 🗑️, so a reader of
+    /// the room can tell it from an unassign.
+    RemoveUnapproved { skill: String },
     /// `skills_disabled`: leave it, and log. The flag says nothing about the
     /// assignment, and treating a feature-flag state as a revocation would
     /// strip every agent on a flag flip.
@@ -1733,6 +1806,9 @@ pub fn decide_refetch(outcome: &FetchOutcome) -> RefetchAction {
     match outcome {
         FetchOutcome::Assigned => RefetchAction::Swap,
         FetchOutcome::NoSkillAssigned => RefetchAction::Remove,
+        FetchOutcome::AwaitingApproval { skill } => RefetchAction::RemoveUnapproved {
+            skill: skill.clone(),
+        },
         FetchOutcome::SkillsDisabled => RefetchAction::Leave,
         FetchOutcome::Failed(reason) => RefetchAction::KeepLastGood {
             reason: reason.clone(),
@@ -1762,6 +1838,12 @@ pub enum RefetchOutcome {
     LeftAlone,
     /// The fetch failed; the previous skill is still in place.
     KeptLastGood { reason: String },
+    /// [v1.20] The assigned skill has no approved version: what was on disk
+    /// (if anything) is gone, and the agent has nothing from this project.
+    RemovedUnapproved {
+        path: Option<PathBuf>,
+        skill: String,
+    },
     /// The switch is off, or the config is unusable. Nothing happened.
     NotConfigured,
 }
@@ -1875,49 +1957,24 @@ where
             }
         }
 
-        RefetchAction::Remove => {
-            let installed = installed_skill();
-            let removed = match &installed {
-                Some(skill) => match remove_skill_dir(&cfg.skills_root, &skill.directory) {
-                    Ok(path) => path,
-                    Err(e) => {
-                        // The directory is still there and the agent is still
-                        // using a skill ENGRAM says it should not have. That is
-                        // worth an alert, not silence.
-                        tracing::error!(
-                            error = %e,
-                            "engram skill refetch: the assignment is gone but the directory \
-                             could not be removed; the agent is running a revoked skill"
-                        );
-                        record_trouble(SkillTrouble::Degraded {
-                            reason: format!("could not remove a revoked skill: {e}"),
-                        });
-                        return RefetchOutcome::KeptLastGood {
-                            reason: e.to_string(),
-                        };
-                    }
-                },
-                None => None,
-            };
-            // ⚠️ Clear the bootstrap record whether or not a directory was
-            // there. It names a skill the agent no longer has, and an
-            // instruction to load a skill that is not on disk sends the model
-            // to a tool call that fails — acceptance check 8.
-            clear_installed();
-            // The agent now has no skill. Whether it may still work is item
-            // 4/5's question, answered with the project's own setting.
-            if require_assigned_skill {
-                record_trouble(SkillTrouble::Refusing {
-                    reason: "the assigned skill was removed and this project requires one".into(),
-                });
-            } else {
-                clear_trouble();
-            }
-            match removed {
-                Some(path) => RefetchOutcome::Removed { path },
-                None => RefetchOutcome::NothingToRemove,
-            }
-        }
+        RefetchAction::Remove => match remove_installed(
+            cfg,
+            require_assigned_skill,
+            "the assigned skill was removed and this project requires one".into(),
+        ) {
+            Ok(Some(path)) => RefetchOutcome::Removed { path },
+            Ok(None) => RefetchOutcome::NothingToRemove,
+            Err(reason) => RefetchOutcome::KeptLastGood { reason },
+        },
+
+        RefetchAction::RemoveUnapproved { skill } => match remove_installed(
+            cfg,
+            require_assigned_skill,
+            format!("awaiting approval: {skill}"),
+        ) {
+            Ok(path) => RefetchOutcome::RemovedUnapproved { path, skill },
+            Err(reason) => RefetchOutcome::KeptLastGood { reason },
+        },
 
         RefetchAction::Leave => {
             // `skills_disabled` outranks the requirement, cached or local
@@ -1940,6 +1997,53 @@ where
     }
 }
 
+/// Take the installed skill off the disk and out of the bootstrap, then let the
+/// project's requirement decide whether the agent may still work. Shared by an
+/// unassign and by `awaiting_approval` [v1.20], which differ only in the receipt
+/// and in the refusing reason.
+///
+/// `Err` carries the reason the directory could not be removed: the agent is
+/// still running a skill ENGRAM says it should not have, which the caller
+/// reports as `KeptLastGood` -- worth an alert, not silence.
+fn remove_installed(
+    cfg: &SkillFetchConfig,
+    require_assigned_skill: bool,
+    refusing_reason: String,
+) -> Result<Option<PathBuf>, String> {
+    let removed = match installed_skill() {
+        Some(skill) => match remove_skill_dir(&cfg.skills_root, &skill.directory) {
+            Ok(path) => path,
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "engram skill refetch: the assignment is gone but the directory \
+                     could not be removed; the agent is running a revoked skill"
+                );
+                record_trouble(SkillTrouble::Degraded {
+                    reason: format!("could not remove a revoked skill: {e}"),
+                });
+                return Err(e.to_string());
+            }
+        },
+        None => None,
+    };
+    // ⚠️ Clear the bootstrap record whether or not a directory was there. It
+    // names a skill the agent no longer has, and an instruction to load a skill
+    // that is not on disk sends the model to a tool call that fails --
+    // acceptance check 8.
+    clear_installed();
+    // The agent now has no skill. Whether it may still work is item 4/5's
+    // question, answered with the project's own setting.
+    if require_assigned_skill {
+        record_trouble(SkillTrouble::Refusing {
+            reason: refusing_reason,
+        });
+    } else {
+        clear_trouble();
+    }
+    Ok(removed)
+}
+
 /// The receipt for one refetch: a reaction, never a reply.
 ///
 /// A reaction is a signed event in the audit log, so "the doorbell was
@@ -1954,6 +2058,9 @@ pub fn doorbell_receipt(outcome: &RefetchOutcome) -> Option<&'static str> {
         // The doorbell asked for a refresh and did not get one. The room's
         // receipt says so, and the announcement says why.
         RefetchOutcome::KeptLastGood { .. } => Some("⚠️"),
+        // [v1.20] ⚠️, not 🗑️: the directory went, but this is "waiting on a
+        // decision", not an unassign, and the room should see the difference.
+        RefetchOutcome::RemovedUnapproved { .. } => Some("⚠️"),
         RefetchOutcome::LeftAlone | RefetchOutcome::NotConfigured => None,
     }
 }
@@ -2041,6 +2148,12 @@ pub async fn handle_skill_doorbell(doorbell: &SkillDoorbell) -> RefetchOutcome {
         RefetchOutcome::KeptLastGood { reason } => tracing::error!(
             reason = %reason,
             "engram skill doorbell: the refetch failed; the previous skill is still in place"
+        ),
+        RefetchOutcome::RemovedUnapproved { path, skill } => tracing::warn!(
+            skill = %skill,
+            removed = path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            "engram skill doorbell: the assigned skill has no approved version; \
+             nothing from this project is installed"
         ),
         RefetchOutcome::NotConfigured => {}
     }
@@ -4046,6 +4159,186 @@ mod policy_tests {
             other => panic!("expected Swapped, got {other:?}"),
         }
         assert!(root.path().join("buzz-coder/SKILL.md").is_file());
+        clear_installed();
+        clear_trouble();
+    }
+
+    // ── Buzz v1.6.0 C1: seam v1.20 approved-only skills ─────────────────────
+
+    #[test]
+    fn awaiting_approval_is_a_result_that_names_the_skill_and_carries_the_requirement() {
+        let f = interpret_payload(
+            r#"{"status":"awaiting_approval","project_id":"project:1","skill":{"name":"trailhead-api-builder"},
+               "approval":{"status":"awaiting","approved_version_id":null,"serving":"approved"},
+               "require_assigned_skill":true}"#,
+        );
+        assert_eq!(
+            f.outcome,
+            FetchOutcome::AwaitingApproval {
+                skill: "trailhead-api-builder".into()
+            }
+        );
+        assert_eq!(
+            f.require_assigned_skill,
+            Some(true),
+            "§1.4: it carries the field"
+        );
+        assert!(!requirement_field_missing(
+            &f.outcome,
+            f.require_assigned_skill
+        ));
+        // Required: refuse, and say which skill waits on a decision.
+        match decide(&f.outcome, true, 0) {
+            HarnessAction::RefuseTasks { reason } => {
+                assert_eq!(reason, "awaiting approval: trailhead-api-builder")
+            }
+            other => panic!("expected RefuseTasks, got {other:?}"),
+        }
+        // Not required: start, and announce nothing -- it is not trouble.
+        assert_eq!(decide(&f.outcome, false, 0), HarnessAction::StartNormally);
+        // ⚠️ Never a retry: before v1.6.0 this fell into `unknown status`.
+        assert!(!matches!(
+            decide(&f.outcome, false, 0),
+            HarnessAction::Retry { .. }
+        ));
+    }
+
+    #[test]
+    fn a_genuinely_unknown_status_is_still_a_failure() {
+        match interpret_payload(r#"{"status":"awaiting_something_else"}"#).outcome {
+            FetchOutcome::Failed(why) => assert!(why.contains("unknown status"), "{why}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn under_serving_approved_a_root_other_than_the_approved_one_is_refused() {
+        let body = |served: &str, approved: &str, serving: &str| {
+            format!(
+                r#"{{"status":"assigned","skill":{{"name":"buzz-coder","chain_id":"c","version_id":"{served}"}},
+                   "skill_md":{{"directory":"buzz-coder","files":[{{"path":"SKILL.md","content":"x"}}]}},
+                   "resolved_at":"2026-12-01T00:00:00Z",
+                   "approval":{{"status":"approved","approved_version_id":"{approved}","serving":"{serving}"}}}}"#
+            )
+        };
+        // The normal case: served == approved.
+        assert_eq!(
+            interpret_payload(&body("v2", "v2", "approved")).outcome,
+            FetchOutcome::Assigned
+        );
+        // An ENGRAM defect: refused as a failed fetch, so the policy is the
+        // existing one (startup degraded/refusing, refetch keeps the last good).
+        match interpret_payload(&body("v3", "v2", "approved")).outcome {
+            FetchOutcome::Failed(why) => {
+                assert!(why.contains("served version not approved"), "{why}")
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // Under "head" the block is information: install as today.
+        assert_eq!(
+            interpret_payload(&body("v3", "v2", "head")).outcome,
+            FetchOutcome::Assigned
+        );
+        // A server older than v1.20 sends no `serving`: install as today.
+        let old = r#"{"status":"assigned","skill":{"name":"buzz-coder","chain_id":"c","version_id":"v3"},
+                      "skill_md":{"directory":"buzz-coder","files":[{"path":"SKILL.md","content":"x"}]},
+                      "approval":{"status":"approved","approved_version_id":"v2"}}"#;
+        assert_eq!(interpret_payload(old).outcome, FetchOutcome::Assigned);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn awaiting_approval_on_a_refetch_removes_the_skill_with_a_warning_receipt() {
+        let _serialised = state_test_guard_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(root.path(), true);
+        let install = Script::new(vec![assigned()]);
+        let _ = refetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            install.next()
+        })
+        .await;
+        assert!(root.path().join("buzz-coder/SKILL.md").is_file());
+
+        let waiting = Script::new(vec![Fetched::result(
+            FetchOutcome::AwaitingApproval {
+                skill: "buzz-coder".into(),
+            },
+            Some(true),
+        )]);
+        let out = refetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            waiting.next()
+        })
+        .await;
+        match &out {
+            RefetchOutcome::RemovedUnapproved { path, skill } => {
+                assert_eq!(
+                    path.as_deref(),
+                    Some(root.path().join("buzz-coder").as_path())
+                );
+                assert_eq!(skill, "buzz-coder");
+            }
+            other => panic!("expected RemovedUnapproved, got {other:?}"),
+        }
+        assert!(
+            !root.path().join("buzz-coder").exists(),
+            "⚠️ the v1.5.x bug: an unapproved reassignment must not leave the old skill running"
+        );
+        assert_eq!(installed_skill(), None);
+        assert_eq!(
+            doorbell_receipt(&out),
+            Some("⚠️"),
+            "not 🗑️: it is not an unassign"
+        );
+        assert_eq!(
+            refusing_reason().as_deref(),
+            Some("awaiting approval: buzz-coder"),
+            "the reason the refusing announcement carries"
+        );
+        clear_installed();
+        clear_trouble();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refetch_swaps_even_when_the_root_version_is_unchanged() {
+        // [seam v1.20 v3] A part approved at its home rings `skill.revised` with
+        // the ROOT version unchanged. A future "same version, skip the swap"
+        // optimisation would silently stop every part approval from reaching
+        // the agent. This pins that the composition, not the root id, decides.
+        let _serialised = state_test_guard_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(root.path(), false);
+        let first = Script::new(vec![assigned()]);
+        let _ = refetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            first.next()
+        })
+        .await;
+        let skill_md = root.path().join("buzz-coder/SKILL.md");
+        let before = std::fs::read_to_string(&skill_md).unwrap();
+
+        let mut again = assigned();
+        if let Some(md) = again.skill_md.as_mut() {
+            let f = md
+                .files
+                .iter_mut()
+                .find(|f| f.path == "SKILL.md")
+                .expect("fixture has SKILL.md");
+            f.content
+                .push_str("\n<!-- a part approved at its home -->\n");
+        }
+        let second = Script::new(vec![again]);
+        match refetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            second.next()
+        })
+        .await
+        {
+            RefetchOutcome::Swapped { .. } => {}
+            other => panic!("expected Swapped, got {other:?}"),
+        }
+        let after = std::fs::read_to_string(&skill_md).unwrap();
+        assert_ne!(
+            before, after,
+            "the new part reached the disk with the same root"
+        );
+        assert!(after.contains("a part approved at its home"));
         clear_installed();
         clear_trouble();
     }
