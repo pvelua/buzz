@@ -1473,6 +1473,28 @@ where
         cfg.require_assigned_skill,
     );
 
+    // v1.6.0 (review of seam v1.20 §6, measured on DEV): at startup a
+    // successful "nothing is served" answer must retire what an earlier process
+    // installed -- the directory survived the restart on the bind mount.
+    match &fetched.outcome {
+        FetchOutcome::NoSkillAssigned => {
+            if let Err(e) = retire_previous(&cfg.skills_root, None) {
+                tracing::error!(error = %e, "engram skill fetch: could not remove a revoked skill");
+            }
+        }
+        FetchOutcome::AwaitingApproval { skill } => {
+            tracing::info!(
+                skill = %skill,
+                "engram skill fetch: awaiting approval; the assigned skill has no approved \
+                 version in this project, so nothing from it is installed"
+            );
+            if let Err(e) = retire_previous(&cfg.skills_root, None) {
+                tracing::error!(error = %e, "engram skill fetch: could not remove a revoked skill");
+            }
+        }
+        _ => {}
+    }
+
     match decide(&fetched.outcome, require_assigned_skill, attempts) {
         HarnessAction::InstallSkill => {
             let Some(skill) = fetched.skill_md else {
@@ -1489,6 +1511,11 @@ where
                 // load a skill that is not on disk sends the agent to a
                 // tool call that fails.
                 Ok(path) => {
+                    // v1.6.0: a skill reassigned under another name while the
+                    // agent was down must not stay beside the new one.
+                    if let Err(e) = retire_previous(&cfg.skills_root, Some(&skill.directory)) {
+                        tracing::error!(error = %e, "engram skill fetch: could not remove the previous skill");
+                    }
                     let installed = installed_from(&skill, &path, fetched.resolved.as_ref());
                     // Item 6: the files are on disk either way. What the
                     // gap decides is whether this agent may work.
@@ -1848,6 +1875,61 @@ pub enum RefetchOutcome {
     NotConfigured,
 }
 
+/// The file on the skills root that records which directory ENGRAM installed.
+///
+/// ⚠️ **Why it exists (Buzz v1.6.0, measured on DEV 2026-12-01).** What the
+/// agent installed used to be remembered only in-process (`installed_skill`),
+/// while the directory lives on a **bind mount** that survives a restart. So
+/// after a restart nothing knew which directory was ENGRAM's: an unassign or an
+/// `awaiting_approval` seen at startup left the old skill on disk for Goose to
+/// read every turn, and a refetch to a skill with a **different name** wrote the
+/// new directory beside the old one. The marker persists the one fact that was
+/// missing. A dotfile, so Goose's loader (which reads `*/SKILL.md`) ignores it.
+const INSTALLED_MARKER: &str = ".engram-installed";
+
+fn read_installed_marker(skills_root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(skills_root.join(INSTALLED_MARKER)).ok()?;
+    let name = raw.trim().to_string();
+    // Same discipline as the removal itself: one segment, or nothing.
+    check_segment(&name).ok()?;
+    Some(name)
+}
+
+fn write_installed_marker(skills_root: &Path, directory: &str) {
+    if let Err(e) = fs::write(skills_root.join(INSTALLED_MARKER), format!("{directory}\n")) {
+        tracing::warn!(error = %e, "engram skill: could not record the installed directory");
+    }
+}
+
+fn clear_installed_marker(skills_root: &Path) {
+    let _ = fs::remove_file(skills_root.join(INSTALLED_MARKER));
+}
+
+/// Remove the directory ENGRAM installed before, unless it is `keep`, and
+/// record `keep` as the installed one (or nothing).
+///
+/// The previous directory is the marker's, else this process's record. Called
+/// **only on a successful answer** (an install, `no_skill_assigned`,
+/// `awaiting_approval`): never on a failed fetch, which may be an outage, and
+/// never on `skills_disabled`, which says nothing about the assignment.
+fn retire_previous(skills_root: &Path, keep: Option<&str>) -> Result<(), SkillWriteError> {
+    let previous =
+        read_installed_marker(skills_root).or_else(|| installed_skill().map(|s| s.directory));
+    if let Some(prev) = previous.filter(|p| Some(p.as_str()) != keep) {
+        if let Some(path) = remove_skill_dir(skills_root, &prev)? {
+            tracing::warn!(
+                path = %path.display(),
+                "engram skill: removed the previously installed skill, which ENGRAM no longer serves"
+            );
+        }
+    }
+    match keep {
+        Some(dir) => write_installed_marker(skills_root, dir),
+        None => clear_installed_marker(skills_root),
+    }
+    Ok(())
+}
+
 /// Remove an installed skill directory, with the same path discipline the
 /// writer uses.
 ///
@@ -1923,6 +2005,11 @@ where
             };
             match skill.write_into(&cfg.skills_root) {
                 Ok(path) => {
+                    // v1.6.0: a reassignment to a skill with another name must
+                    // not leave the old directory beside the new one.
+                    if let Err(e) = retire_previous(&cfg.skills_root, Some(&skill.directory)) {
+                        tracing::error!(error = %e, "engram skill refetch: could not remove the previous skill");
+                    }
                     let installed = installed_from(&skill, &path, fetched.resolved.as_ref());
                     record_installed(installed.clone());
                     match gap_trouble(&fetched.unreadable_parts, require_assigned_skill) {
@@ -2010,8 +2097,12 @@ fn remove_installed(
     require_assigned_skill: bool,
     refusing_reason: String,
 ) -> Result<Option<PathBuf>, String> {
-    let removed = match installed_skill() {
-        Some(skill) => match remove_skill_dir(&cfg.skills_root, &skill.directory) {
+    // The marker first: after a restart this process has no record of what an
+    // earlier one installed (v1.6.0).
+    let previous =
+        read_installed_marker(&cfg.skills_root).or_else(|| installed_skill().map(|s| s.directory));
+    let removed = match previous {
+        Some(directory) => match remove_skill_dir(&cfg.skills_root, &directory) {
             Ok(path) => path,
             Err(e) => {
                 tracing::error!(
@@ -2032,6 +2123,7 @@ fn remove_installed(
     // that is not on disk sends the model to a tool call that fails --
     // acceptance check 8.
     clear_installed();
+    clear_installed_marker(&cfg.skills_root);
     // The agent now has no skill. Whether it may still work is item 4/5's
     // question, answered with the project's own setting.
     if require_assigned_skill {
@@ -4341,6 +4433,169 @@ mod policy_tests {
         assert!(after.contains("a part approved at its home"));
         clear_installed();
         clear_trouble();
+    }
+
+    // ── v1.6.0: the installed directory survives a restart, so it is marked ──
+
+    /// Install through the startup path, then forget this process's record, as
+    /// a container restart does. Only the marker on the "mount" remains.
+    async fn install_then_restart(cfg: &SkillFetchConfig) {
+        let script = Script::new(vec![assigned()]);
+        let out = fetch_with_policy(cfg, &mut RequirementCache::new(), || async {
+            script.next()
+        })
+        .await;
+        assert!(matches!(out, StartupOutcome::Installed { .. }), "{out:?}");
+        assert_eq!(
+            read_installed_marker(&cfg.skills_root).as_deref(),
+            Some("buzz-coder"),
+            "the install is recorded on the skills root"
+        );
+        clear_installed();
+        clear_trouble();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unassign_seen_at_startup_removes_what_an_earlier_process_installed() {
+        // Measured on DEV 2026-12-01 before this fix: the directory survived
+        // the restart and Goose kept reading a revoked skill.
+        let _serialised = state_test_guard_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(root.path(), false);
+        install_then_restart(&cfg).await;
+        assert!(root.path().join("buzz-coder").is_dir());
+
+        let none = Script::new(vec![Fetched::result(
+            FetchOutcome::NoSkillAssigned,
+            Some(false),
+        )]);
+        let out =
+            fetch_with_policy(&cfg, &mut RequirementCache::new(), || async { none.next() }).await;
+        assert_eq!(out, StartupOutcome::StartedNormally);
+        assert!(
+            !root.path().join("buzz-coder").exists(),
+            "the revoked skill is off the disk"
+        );
+        assert_eq!(
+            read_installed_marker(root.path()),
+            None,
+            "and the marker with it"
+        );
+        assert!(
+            root.path().is_dir(),
+            "the skills root itself is never touched"
+        );
+        clear_installed();
+        clear_trouble();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn awaiting_approval_seen_at_startup_removes_what_an_earlier_process_installed() {
+        let _serialised = state_test_guard_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(root.path(), true);
+        install_then_restart(&cfg).await;
+
+        let waiting = Script::new(vec![Fetched::result(
+            FetchOutcome::AwaitingApproval {
+                skill: "trailhead-api-builder".into(),
+            },
+            Some(true),
+        )]);
+        let out = fetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            waiting.next()
+        })
+        .await;
+        assert_eq!(
+            out,
+            StartupOutcome::RefuseTasks {
+                reason: "awaiting approval: trailhead-api-builder".into()
+            }
+        );
+        assert!(!root.path().join("buzz-coder").exists());
+        assert_eq!(read_installed_marker(root.path()), None);
+        clear_installed();
+        clear_trouble();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_fetch_or_disabled_skills_at_startup_leave_the_disk_alone() {
+        // Controls: an outage must not strip a working agent, and a feature
+        // flag says nothing about the assignment.
+        let _serialised = state_test_guard_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(root.path(), false);
+        install_then_restart(&cfg).await;
+
+        let failed = Script::new(vec![Fetched::failed("HTTP 503"); 4]);
+        let _ = fetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            failed.next()
+        })
+        .await;
+        assert!(
+            root.path().join("buzz-coder").is_dir(),
+            "an outage removes nothing"
+        );
+
+        let disabled = Script::new(vec![Fetched::plain(FetchOutcome::SkillsDisabled)]);
+        let _ = fetch_with_policy(&cfg, &mut RequirementCache::new(), || async {
+            disabled.next()
+        })
+        .await;
+        assert!(
+            root.path().join("buzz-coder").is_dir(),
+            "skills_disabled removes nothing"
+        );
+        assert_eq!(
+            read_installed_marker(root.path()).as_deref(),
+            Some("buzz-coder")
+        );
+        clear_installed();
+        clear_trouble();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refetch_to_a_skill_with_another_name_removes_the_old_directory() {
+        // Found reading the code for the restart case: the swap wrote the new
+        // directory beside the old one, so a reassignment left both for Goose.
+        let _serialised = state_test_guard_async().await;
+        let root = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(root.path(), false);
+        install_then_restart(&cfg).await;
+
+        let mut other = assigned();
+        if let Some(md) = other.skill_md.as_mut() {
+            md.directory = "buzz-researcher".into();
+        }
+        let next = Script::new(vec![other]);
+        match refetch_with_policy(&cfg, &mut RequirementCache::new(), || async { next.next() })
+            .await
+        {
+            RefetchOutcome::Swapped { path, .. } => {
+                assert_eq!(path, root.path().join("buzz-researcher"))
+            }
+            other => panic!("expected Swapped, got {other:?}"),
+        }
+        assert!(root.path().join("buzz-researcher/SKILL.md").is_file());
+        assert!(
+            !root.path().join("buzz-coder").exists(),
+            "the old skill is gone"
+        );
+        assert_eq!(
+            read_installed_marker(root.path()).as_deref(),
+            Some("buzz-researcher")
+        );
+        clear_installed();
+        clear_trouble();
+    }
+
+    #[test]
+    fn a_marker_that_is_not_one_segment_is_ignored_rather_than_followed() {
+        let root = tempfile::tempdir().unwrap();
+        for bad in ["../etc", "a/b", "", ".."] {
+            std::fs::write(root.path().join(INSTALLED_MARKER), bad).unwrap();
+            assert_eq!(read_installed_marker(root.path()), None, "{bad:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
