@@ -2552,7 +2552,7 @@ pub async fn run_prompt_task(
     if let PromptSource::Channel(scope) = &source {
         if replace_if_skill_changed(&mut agent.state, scope, (ctx.skill_generation)()) {
             tracing::info!(
-                
+
                 channel_id = %scope.channel_id(),
                 scope = %scope.telemetry_label(),
                 "the installed skill changed since this session began; starting a fresh session"
