@@ -157,6 +157,26 @@ pub struct SessionState {
     /// pool uses this fence to discard that stale provider session before the
     /// worker becomes claimable again.
     scope_owner_generations: HashMap<SessionScope, u64>,
+    /// The installed-skill generation each session was created under
+    /// ([`crate::engram_skill::skill_generation`]). A session whose generation
+    /// is older than the current one is replaced before its next turn (D4).
+    pub skill_generations: HashMap<SessionScope, u64>,
+}
+
+/// D4: drop `scope`'s session when it was created under another installed
+/// skill than `current`, so the next turn starts a fresh one. A session with
+/// no recorded generation predates the check and counts as generation 0.
+/// Returns whether a live session was dropped.
+pub(crate) fn replace_if_skill_changed(
+    state: &mut SessionState,
+    scope: &SessionScope,
+    current: u64,
+) -> bool {
+    if !state.sessions.contains_key(scope) {
+        return false;
+    }
+    let born = state.skill_generations.get(scope).copied().unwrap_or(0);
+    born != current && state.invalidate_scope(scope)
 }
 
 impl SessionState {
@@ -186,6 +206,7 @@ impl SessionState {
         self.canvas_sections.remove(scope);
         self.deliveries.remove(scope);
         self.scope_owner_generations.remove(scope);
+        self.skill_generations.remove(scope);
         self.sessions.remove(scope).is_some()
     }
 
@@ -218,6 +239,7 @@ impl SessionState {
     /// Invalidate all sessions and turn counters (e.g. after agent exit).
     pub fn invalidate_all(&mut self) {
         self.sessions.clear();
+        self.skill_generations.clear();
         self.turn_counts.clear();
         self.heartbeat_session = None;
         self.heartbeat_turn_count = 0;
@@ -863,6 +885,10 @@ pub struct PromptContext {
     /// `ENGRAM_OBSERVE` is on and complete; then every turn that sent
     /// `session/prompt` produces one record.
     pub observation: Option<crate::turn_sender::Observation>,
+    /// Where the installed-skill generation is read (D4). Production uses
+    /// [`crate::engram_skill::skill_generation`]; a test pins it, because that
+    /// counter is process-wide and other tests install skills concurrently.
+    pub skill_generation: fn() -> u64,
 }
 
 impl AgentPool {
@@ -2505,6 +2531,21 @@ pub async fn run_prompt_task(
         PromptSource::Heartbeat => None,
     };
 
+    // D4 (v1.6.1): a session born under another installed skill holds that
+    // skill's body in its history, and nothing reloads it on a swap. Replace
+    // it now, before anything below decides "new session" from the map, so
+    // the next session re-bootstraps and loads what is installed.
+    if let PromptSource::Channel(scope) = &source {
+        if replace_if_skill_changed(&mut agent.state, scope, (ctx.skill_generation)()) {
+            tracing::info!(
+                target: "pool::session",
+                channel_id = %scope.channel_id(),
+                scope = %scope.telemetry_label(),
+                "the installed skill changed since this session began; starting a fresh session"
+            );
+        }
+    }
+
     //
     // Core memory is delivered inside the system prompt the harness already
     // builds (system role for protocol >= 2, the `<agent-instructions>` user-message
@@ -2664,6 +2705,10 @@ pub async fn run_prompt_task(
                             scope.telemetry_label()
                         );
                         agent.state.sessions.insert(scope.clone(), sid.clone());
+                        agent
+                            .state
+                            .skill_generations
+                            .insert(scope.clone(), (ctx.skill_generation)());
                         agent
                             .state
                             .deliveries
@@ -5757,6 +5802,41 @@ mod tests {
 
     /// Conversation scope for a channel — the scope these pool tests exercise
     /// (equivalent to the pre-thread-scoping channel key).
+    #[test]
+    fn a_session_born_under_another_skill_is_replaced() {
+        let ch = Uuid::new_v4();
+        let mut st = SessionState::default();
+        st.sessions.insert(conv(ch), "s1".into());
+        st.skill_generations.insert(conv(ch), 3);
+        assert!(
+            !replace_if_skill_changed(&mut st, &conv(ch), 3),
+            "same skill: reused"
+        );
+        assert_eq!(st.sessions.get(&conv(ch)).map(String::as_str), Some("s1"));
+        assert!(
+            replace_if_skill_changed(&mut st, &conv(ch), 4),
+            "skill changed: replaced"
+        );
+        assert!(!st.sessions.contains_key(&conv(ch)));
+        assert!(
+            !st.skill_generations.contains_key(&conv(ch)),
+            "cleared with the session"
+        );
+        assert!(
+            !replace_if_skill_changed(&mut st, &conv(ch), 4),
+            "no session: nothing to do"
+        );
+    }
+
+    #[test]
+    fn a_session_from_before_the_check_counts_as_generation_zero() {
+        let ch = Uuid::new_v4();
+        let mut st = SessionState::default();
+        st.sessions.insert(conv(ch), "s".into());
+        assert!(!replace_if_skill_changed(&mut st, &conv(ch), 0));
+        assert!(replace_if_skill_changed(&mut st, &conv(ch), 1));
+    }
+
     fn conv(channel_id: Uuid) -> SessionScope {
         SessionScope::Conversation { channel_id }
     }
@@ -10468,6 +10548,7 @@ done"#;
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
             observation: None,
+            skill_generation: || 0,
         }
     }
 

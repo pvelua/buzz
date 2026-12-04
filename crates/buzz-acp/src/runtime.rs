@@ -122,5 +122,6 @@ fn make_prompt_context(
         harness_name: crate::config::normalize_agent_command_identity(&config.agent_command),
         relay_url: config.relay_url.clone(),
         observation: crate::turn_sender::Observation::start(),
+        skill_generation: crate::engram_skill::skill_generation,
     })
 }

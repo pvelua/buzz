@@ -2434,9 +2434,44 @@ fn installed_slot() -> &'static std::sync::RwLock<Option<InstalledSkill>> {
     INSTALLED.get_or_init(|| std::sync::RwLock::new(None))
 }
 
+/// What is installed, as far as a session's context is concerned. It moves
+/// whenever the installed skill's content changes (another directory, or the
+/// same one with other bytes), and on a removal; never on a refetch that
+/// rewrote identical bytes.
+///
+/// ⚠️ Why it exists (Buzz v1.6.1 D4, measured on PROD 2026-12-03/04): a skill's
+/// BODY enters the conversation only through `load_skill`, which the bootstrap
+/// asks for at session start, so a swap mid-session changed the disk and left
+/// the context holding the old body. The pool compares a session's generation
+/// with this one before reusing it, and starts a fresh session on a mismatch,
+/// so the next turn re-bootstraps and loads what is now installed.
+static SKILL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn skill_generation() -> u64 {
+    SKILL_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The identity of an installed skill's content: its directory and, when the
+/// digest could be read, the digest.
+fn content_key(skill: &InstalledSkill) -> (String, Option<String>) {
+    (
+        skill.directory.clone(),
+        skill.skill_ref.as_ref().map(|r| r.digest.clone()),
+    )
+}
+
+/// Whether installing `next` over `prev` changes what a session would load.
+fn content_changed(prev: Option<&InstalledSkill>, next: &InstalledSkill) -> bool {
+    prev.map(content_key) != Some(content_key(next))
+}
+
 pub fn record_installed(skill: InstalledSkill) {
     if let Ok(mut slot) = installed_slot().write() {
+        let changed = content_changed(slot.as_ref(), &skill);
         *slot = Some(skill);
+        if changed {
+            SKILL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2451,7 +2486,9 @@ pub fn installed_skill() -> Option<InstalledSkill> {
 /// system prompt for a directory that is gone.
 pub fn clear_installed() {
     if let Ok(mut slot) = installed_slot().write() {
-        *slot = None;
+        if slot.take().is_some() {
+            SKILL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2948,6 +2985,40 @@ pub async fn maybe_announce(channel_id: uuid::Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── v1.6.1 D4: a content change moves the skill generation ─────────
+
+    fn installed_with(dir: &str, digest: Option<&str>) -> InstalledSkill {
+        InstalledSkill {
+            directory: dir.into(),
+            references: Vec::new(),
+            skill_ref: digest.map(|d| SkillRef {
+                chain_id: "c".into(),
+                version_id: "v".into(),
+                fetched_at: "t".into(),
+                digest: d.into(),
+                parts: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn only_a_content_change_counts() {
+        let a = installed_with("buzz-coder", Some("sha256:a"));
+        assert!(content_changed(None, &a), "first install");
+        assert!(
+            !content_changed(Some(&a), &installed_with("buzz-coder", Some("sha256:a"))),
+            "a refetch that rewrote identical bytes is not a change"
+        );
+        assert!(
+            content_changed(Some(&a), &installed_with("buzz-coder", Some("sha256:b"))),
+            "a revision (or a part revision) changes the digest"
+        );
+        assert!(
+            content_changed(Some(&a), &installed_with("other", Some("sha256:a"))),
+            "another skill"
+        );
+    }
 
     // ── seam v1.21 §2: skill.parts ─────────────────────────────────────
 
