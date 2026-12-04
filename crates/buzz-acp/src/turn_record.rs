@@ -91,6 +91,127 @@ pub(crate) struct TurnObservation {
     /// assessment reached a channel (D3). The record is still built; the
     /// turn logs one WARN.
     pub assessment_leaked: bool,
+    /// `raw.posted` (seam v1.21 §1): the messages this turn's accepted sends
+    /// put on the relay, as FETCHED BACK from it. `None` until the end-of-turn
+    /// fetch has run, and then always `Some` (`[]` for a turn that sent
+    /// nothing), so a new sender is told from an old one by presence.
+    pub posted: Option<Vec<PostedMessage>>,
+}
+
+/// One `raw.posted` entry (seam v1.21 §1). Everything but `event_id` comes
+/// from the STORED event, never from the command that sent it: a shell can
+/// change the text on the way (it ate an orchestrator's backticks during the
+/// Fernhill calibration). All three are `None` when the fetch failed; the
+/// entry is still sent, so a missing text is visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostedMessage {
+    pub event_id: String,
+    /// The stored event's `h` tag.
+    pub channel_id: Option<String>,
+    /// The stored event's `created_at`, integer seconds.
+    pub created_at: Option<u64>,
+    pub content: Option<String>,
+}
+
+impl PostedMessage {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "event_id": self.event_id,
+            "channel_id": self.channel_id,
+            "created_at": self.created_at,
+            "content": self.content,
+        })
+    }
+}
+
+/// The message kind `raw.posted` lists. A reaction or any other event the
+/// CLI published in the same shell call prints the same `accepted` line, so
+/// the kind of the fetched event is what decides (seam v1.21 §1).
+const MESSAGE_KIND: u64 = 9;
+
+/// Build `raw.posted` from the turn's accepted sends, in send order, and the
+/// events the relay returned for them (`None`: the fetch failed as a whole).
+/// A fetched event that is not a message is dropped; a send with no fetched
+/// event is listed with nulls; a send listed twice is listed once.
+pub(crate) fn posted_from(
+    sends: &[AcceptedSend],
+    fetched: Option<&[serde_json::Value]>,
+) -> Vec<PostedMessage> {
+    let by_id: HashMap<&str, &serde_json::Value> = fetched
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e.get("id").and_then(|i| i.as_str()).map(|i| (i, e)))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    sends
+        .iter()
+        .filter(|s| seen.insert(s.event_id.as_str()))
+        .filter_map(|s| match by_id.get(s.event_id.as_str()) {
+            None => Some(PostedMessage {
+                event_id: s.event_id.clone(),
+                channel_id: None,
+                created_at: None,
+                content: None,
+            }),
+            Some(e) if e.get("kind").and_then(|k| k.as_u64()) != Some(MESSAGE_KIND) => None,
+            Some(e) => Some(PostedMessage {
+                event_id: s.event_id.clone(),
+                channel_id: e.get("tags").and_then(|t| t.as_array()).and_then(|tags| {
+                    tags.iter().find_map(|t| {
+                        let t = t.as_array()?;
+                        (t.first()?.as_str()? == "h")
+                            .then(|| t.get(1)?.as_str().map(str::to_string))
+                            .flatten()
+                    })
+                }),
+                created_at: e.get("created_at").and_then(|c| c.as_u64()),
+                content: e
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .map(str::to_string),
+            }),
+        })
+        .collect()
+}
+
+/// How long the end-of-turn fetch may take in all. Past it, every entry is
+/// listed with nulls: a slow relay delays the record, never the turn, and
+/// never drops it (seam v1.21 §1, "the fetch is bounded").
+pub(crate) const POSTED_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Fetch the turn's accepted sends back from the relay, one query for all of
+/// them, and build `raw.posted`. Never fails: an error is logged and listed.
+pub(crate) async fn fetch_posted(
+    rest: &crate::relay::RestClient,
+    sends: &[AcceptedSend],
+) -> Vec<PostedMessage> {
+    if sends.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<nostr::EventId> = sends
+        .iter()
+        .filter_map(|s| nostr::EventId::from_hex(&s.event_id).ok())
+        .collect();
+    let filter = nostr::Filter::new().ids(ids.clone()).limit(ids.len());
+    let fetched = match tokio::time::timeout(POSTED_FETCH_TIMEOUT, rest.query(&[filter])).await {
+        Ok(Ok(serde_json::Value::Array(events))) => Some(events),
+        Ok(Ok(other)) => {
+            tracing::warn!(response = %other, "raw.posted: the relay's answer was not a list; entries sent with nulls");
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "raw.posted: fetch failed; entries sent with nulls");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_s = POSTED_FETCH_TIMEOUT.as_secs(),
+                "raw.posted: fetch timed out; entries sent with nulls"
+            );
+            None
+        }
+    };
+    posted_from(sends, fetched.as_deref())
 }
 
 /// One accepted `buzz messages send`, read from the shell call's own command
@@ -465,6 +586,86 @@ fn tool_result_text(update: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // ── seam v1.21 §1: raw.posted ─────────────────────────────────────
+
+    fn send(id: char) -> AcceptedSend {
+        AcceptedSend {
+            event_id: id.to_string().repeat(64),
+            channel_id: None,
+        }
+    }
+
+    fn stored(id: char, kind: u64, channel: &str, content: &str) -> serde_json::Value {
+        json!({
+            "id": id.to_string().repeat(64), "kind": kind, "created_at": 1796343402u64,
+            "content": content, "tags": [["p", "x"], ["h", channel]],
+        })
+    }
+
+    #[test]
+    fn posted_takes_the_stored_text_in_send_order() {
+        let fetched = [
+            stored('b', 9, "chan-b", "second"),
+            stored('a', 9, "chan-a", "first `kept`"),
+        ];
+        let p = posted_from(&[send('a'), send('b')], Some(&fetched));
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].event_id, "a".repeat(64), "send order, not fetch order");
+        assert_eq!(p[0].content.as_deref(), Some("first `kept`"));
+        assert_eq!(p[0].channel_id.as_deref(), Some("chan-a"), "from the h tag");
+        assert_eq!(p[0].created_at, Some(1796343402));
+        assert_eq!(p[1].content.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn posted_lists_only_messages() {
+        // A reaction chained in the same shell call prints the same accepted
+        // line; its fetched kind is what drops it.
+        let fetched = [stored('a', 9, "c", "msg"), stored('r', 7, "c", "📘")];
+        let p = posted_from(&[send('a'), send('r')], Some(&fetched));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].event_id, "a".repeat(64));
+    }
+
+    #[test]
+    fn a_send_with_no_fetched_event_is_listed_with_nulls() {
+        let fetched = [stored('a', 9, "c", "msg")];
+        let p = posted_from(&[send('a'), send('m')], Some(&fetched));
+        assert_eq!(p.len(), 2, "a missing text is visible, never dropped");
+        assert_eq!(
+            p[1],
+            PostedMessage {
+                event_id: "m".repeat(64),
+                channel_id: None,
+                created_at: None,
+                content: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_lists_every_send_with_nulls() {
+        let p = posted_from(&[send('a'), send('b')], None);
+        assert_eq!(p.len(), 2);
+        assert!(p
+            .iter()
+            .all(|e| e.content.is_none() && e.channel_id.is_none() && e.created_at.is_none()));
+    }
+
+    #[test]
+    fn no_sends_is_an_empty_list() {
+        assert!(posted_from(&[], None).is_empty());
+    }
+
+    #[test]
+    fn a_send_seen_twice_is_listed_once() {
+        let fetched = [stored('a', 9, "c", "msg")];
+        assert_eq!(
+            posted_from(&[send('a'), send('a')], Some(&fetched)).len(),
+            1
+        );
+    }
 
     // ── D1h: accepted sends ──────────────────────────────────────────────
 
@@ -852,6 +1053,7 @@ mod tests {
             version_id: "v1".into(),
             fetched_at: "t".into(),
             digest: "sha256:x".into(),
+            parts: Vec::new(),
         };
         let mut rec = TurnRecorder::default();
         // Outside a turn: a no-op, not a value carried into the next one.

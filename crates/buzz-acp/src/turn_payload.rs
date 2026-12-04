@@ -211,6 +211,11 @@ pub(crate) fn build_record(
     if let Some(text) = &ctx.trigger_text {
         record["raw"]["trigger_text"] = serde_json::Value::String(text.clone());
     }
+    // Seam v1.21 §1: present (possibly `[]`) on every record from this
+    // sender, absent only when the fetch never ran.
+    if let Some(posted) = &obs.posted {
+        record["raw"]["posted"] = Value::Array(posted.iter().map(|p| p.to_json()).collect());
+    }
     if let Some(skill) = &obs.skill {
         record["skill"] = skill.to_json();
     }
@@ -499,6 +504,7 @@ mod tests {
             version_id: "9ca46238-1750-4348-9226-0034fad966f2".into(),
             fetched_at: "2026-11-08T21:07:52.033087+00:00".into(),
             digest: format!("sha256:{}", "0".repeat(64)),
+            parts: Vec::new(),
         });
         let v = build_record(&ctx(), &obs, None);
         assert_eq!(
@@ -508,7 +514,91 @@ mod tests {
                 "version_id": "9ca46238-1750-4348-9226-0034fad966f2",
                 "fetched_at": "2026-11-08T21:07:52.033087+00:00",
                 "digest": format!("sha256:{}", "0".repeat(64)),
+                "parts": [],
             })
+        );
+    }
+
+    // ── seam v1.21: raw.posted and skill.parts ─────────────────────────
+
+    #[test]
+    fn posted_is_absent_until_fetched_then_always_present() {
+        let mut obs = observed();
+        obs.posted = None;
+        let v = build_record(&ctx(), &obs, None);
+        assert!(
+            v["raw"].get("posted").is_none(),
+            "absent: the fetch never ran"
+        );
+
+        obs.posted = Some(Vec::new());
+        let v = build_record(&ctx(), &obs, None);
+        assert_eq!(
+            v["raw"]["posted"],
+            json!([]),
+            "a turn that sent nothing says so"
+        );
+    }
+
+    #[test]
+    fn posted_entries_are_sent_in_the_v1_21_shape() {
+        let mut obs = observed();
+        obs.posted = Some(vec![
+            crate::turn_record::PostedMessage {
+                event_id: "a".repeat(64),
+                channel_id: Some(OWN.into()),
+                created_at: Some(1796343402),
+                content: Some("posted `text`".into()),
+            },
+            crate::turn_record::PostedMessage {
+                event_id: "b".repeat(64),
+                channel_id: None,
+                created_at: None,
+                content: None,
+            },
+        ]);
+        let v = build_record(&ctx(), &obs, None);
+        assert_eq!(
+            v["raw"]["posted"],
+            json!([
+                {"event_id": "a".repeat(64), "channel_id": OWN, "created_at": 1796343402, "content": "posted `text`"},
+                {"event_id": "b".repeat(64), "channel_id": null, "created_at": null, "content": null},
+            ])
+        );
+        assert!(
+            v["raw"].get("channel_text").is_some(),
+            "channel_text keeps its place"
+        );
+    }
+
+    #[test]
+    fn skill_parts_are_sent_in_composed_order() {
+        let mut obs = observed();
+        obs.skill = Some(crate::engram_skill::SkillRef {
+            chain_id: "root-c".into(),
+            version_id: "root-v".into(),
+            fetched_at: "t".into(),
+            digest: "sha256:x".into(),
+            parts: vec![
+                crate::engram_skill::PartRef {
+                    skill_id: "s1".into(),
+                    chain_id: "c1".into(),
+                    version_id: "v1".into(),
+                },
+                crate::engram_skill::PartRef {
+                    skill_id: "s2".into(),
+                    chain_id: "c2".into(),
+                    version_id: "v2".into(),
+                },
+            ],
+        });
+        let v = build_record(&ctx(), &obs, None);
+        assert_eq!(
+            v["skill"]["parts"],
+            json!([
+                {"skill_id": "s1", "chain_id": "c1", "version_id": "v1"},
+                {"skill_id": "s2", "chain_id": "c2", "version_id": "v2"},
+            ])
         );
     }
 

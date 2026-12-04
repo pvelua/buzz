@@ -5364,23 +5364,38 @@ async fn finish_turn(
         );
         let outcome =
             crate::turn_payload::turn_outcome(obs.stop_reason.as_deref(), failed, degraded);
-        let harness = crate::turn_payload::HarnessFacts {
-            project: &observation.project,
-            build: observation.build.as_deref(),
-            acp_protocol_version,
-            agent_version,
-            send_trigger_text: observation.trigger_text,
-        };
-        let bytes = crate::turn_payload::record_for_turn(
-            &harness,
-            facts,
-            &obs,
-            usage.as_ref(),
-            outcome,
-            chrono::Utc::now(),
-        );
-        observation.sender.submit(bytes);
         log_self_assessment(&obs);
+        // `raw.posted` (seam v1.21 §1) needs the sent events FETCHED BACK from
+        // the relay, so the record is finished in its own task: a slow relay
+        // delays the record by at most POSTED_FETCH_TIMEOUT, never the turn.
+        // Everything is captured now (ended_at included), and the bytes are
+        // built once, so every retry sends the same record.
+        let ended_at = chrono::Utc::now();
+        let observation = observation.clone();
+        let facts = facts.clone();
+        let usage = usage.clone();
+        let agent_version = agent_version.map(str::to_string);
+        let rest = ctx.rest_client.clone();
+        let mut obs = obs;
+        tokio::spawn(async move {
+            obs.posted = Some(crate::turn_record::fetch_posted(&rest, &obs.sends).await);
+            let harness = crate::turn_payload::HarnessFacts {
+                project: &observation.project,
+                build: observation.build.as_deref(),
+                acp_protocol_version,
+                agent_version: agent_version.as_deref(),
+                send_trigger_text: observation.trigger_text,
+            };
+            let bytes = crate::turn_payload::record_for_turn(
+                &harness,
+                &facts,
+                &obs,
+                usage.as_ref(),
+                outcome,
+                ended_at,
+            );
+            observation.sender.submit(bytes);
+        });
     }
     publish_agent_turn_metric(ctx, usage, channel_id, session_id, turn_id, stop_reason).await;
 }

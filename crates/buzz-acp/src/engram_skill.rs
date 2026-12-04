@@ -77,6 +77,17 @@ pub struct ResolvedSkill {
     /// ENGRAM's own resolution time, verbatim. `None` when the response did
     /// not carry it.
     pub resolved_at: Option<String>,
+    /// The installed parts, see [`read_parts`] (seam v1.21 §2).
+    pub parts: Vec<PartRef>,
+}
+
+/// One installed part's ids, as the response gave them (seam v1.21 §2,
+/// `skill.parts`). Each id is read from its own field, as for the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartRef {
+    pub skill_id: String,
+    pub chain_id: String,
+    pub version_id: String,
 }
 
 /// A turn record's `skill` (D2; API note `03f40ec8`): which version ENGRAM
@@ -93,15 +104,31 @@ pub struct SkillRef {
     pub fetched_at: String,
     /// `sha256:<hex>` of the installed directory, see [`directory_digest`].
     pub digest: String,
+    /// Every installed part, root excluded, in composed order (seam v1.21 §2).
+    /// The digest covers them all while `version_id` names only the root, so
+    /// without this a part revision reads as a digest conflict.
+    pub parts: Vec<PartRef>,
 }
 
 impl SkillRef {
     pub fn to_json(&self) -> serde_json::Value {
+        let parts: Vec<serde_json::Value> = self
+            .parts
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "skill_id": p.skill_id,
+                    "chain_id": p.chain_id,
+                    "version_id": p.version_id,
+                })
+            })
+            .collect();
         serde_json::json!({
             "chain_id": self.chain_id,
             "version_id": self.version_id,
             "fetched_at": self.fetched_at,
             "digest": self.digest,
+            "parts": parts,
         })
     }
 }
@@ -179,6 +206,7 @@ pub fn installed_from(
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
                 }),
                 digest,
+                parts: r.parts.clone(),
             }),
             Err(e) => {
                 tracing::error!(
@@ -1093,9 +1121,55 @@ fn read_resolved(value: &serde_json::Value) -> Option<ResolvedSkill> {
                 .get("resolved_at")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            parts: read_parts(value),
         }),
         _ => None,
     }
+}
+
+/// `skill.parts` (seam v1.21 §2): the response's `parts[]` that were
+/// installed, in the order given (delivery order, §7.1), with the root left
+/// out (`role: "assigned"`; v1.21 does not repeat it) and any part listed in
+/// `unreadable_parts` left out (it never reached the disk). A part missing
+/// any of its three ids is skipped rather than half-reported.
+fn read_parts(value: &serde_json::Value) -> Vec<PartRef> {
+    let unreadable: std::collections::HashSet<u64> = value
+        .get("unreadable_parts")
+        .and_then(|u| u.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| p.get("position").and_then(|x| x.as_u64()))
+                .collect()
+        })
+        .unwrap_or_default();
+    value
+        .get("parts")
+        .and_then(|p| p.as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("role").and_then(|r| r.as_str()) != Some("assigned"))
+                .filter(|p| {
+                    p.get("position")
+                        .and_then(|x| x.as_u64())
+                        .is_none_or(|pos| !unreadable.contains(&pos))
+                })
+                .filter_map(|p| {
+                    let id = |f: &str| {
+                        p.get(f)
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    };
+                    Some(PartRef {
+                        skill_id: id("skill_id")?,
+                        chain_id: id("chain_id")?,
+                        version_id: id("version_id")?,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `unreadable_parts`, read so that nothing can make a named gap invisible.
@@ -2874,6 +2948,61 @@ pub async fn maybe_announce(channel_id: uuid::Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── seam v1.21 §2: skill.parts ─────────────────────────────────────
+
+    fn part(pos: u64, role: &str, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "position": pos, "role": role,
+            "skill_id": format!("s-{id}"), "chain_id": format!("c-{id}"), "version_id": format!("v-{id}"),
+        })
+    }
+
+    #[test]
+    fn parts_leave_out_the_root_and_keep_delivery_order() {
+        let v = serde_json::json!({
+            "skill": {"chain_id": "c-root", "version_id": "v-root"},
+            "parts": [part(1, "inherited", "def"), part(2, "assigned", "root"), part(3, "included", "cd")],
+        });
+        let r = read_resolved(&v).unwrap();
+        let ids: Vec<&str> = r.parts.iter().map(|p| p.chain_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["c-def", "c-cd"],
+            "root not repeated (v1.21 §2), order kept"
+        );
+        assert_eq!(r.parts[1].version_id, "v-cd");
+        assert_eq!(r.parts[1].skill_id, "s-cd");
+    }
+
+    #[test]
+    fn an_unreadable_part_is_not_reported_as_installed() {
+        let v = serde_json::json!({
+            "skill": {"chain_id": "c", "version_id": "v"},
+            "parts": [part(1, "included", "ok"), part(2, "included", "gap")],
+            "unreadable_parts": [{"position": 2, "skill_id": "s-gap", "reason": "not_approved"}],
+        });
+        let ids: Vec<String> = read_resolved(&v)
+            .unwrap()
+            .parts
+            .into_iter()
+            .map(|p| p.chain_id)
+            .collect();
+        assert_eq!(ids, ["c-ok"]);
+    }
+
+    #[test]
+    fn a_part_missing_an_id_is_skipped_and_no_parts_is_empty() {
+        let mut half = part(1, "included", "x");
+        half["version_id"] = serde_json::Value::Null;
+        let v = serde_json::json!({"skill": {"chain_id": "c", "version_id": "v"}, "parts": [half]});
+        assert!(read_resolved(&v).unwrap().parts.is_empty());
+        let v = serde_json::json!({"skill": {"chain_id": "c", "version_id": "v"}});
+        assert!(
+            read_resolved(&v).unwrap().parts.is_empty(),
+            "no parts array: []"
+        );
+    }
 
     fn file(path: &str, content: &str) -> SkillFile {
         SkillFile {
@@ -5686,6 +5815,7 @@ mod skill_ref_tests {
             chain_id: "c".into(),
             version_id: "v".into(),
             resolved_at: Some("2026-11-08T21:07:52.033087+00:00".into()),
+            parts: Vec::new(),
         };
         let r = installed_from(&skill, &path, Some(&with))
             .skill_ref
