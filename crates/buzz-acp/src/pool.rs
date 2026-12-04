@@ -176,7 +176,21 @@ pub(crate) fn replace_if_skill_changed(
         return false;
     }
     let born = state.skill_generations.get(scope).copied().unwrap_or(0);
-    born != current && state.invalidate_scope(scope)
+    if born == current {
+        return false;
+    }
+    // Keep the pool's ownership fence: this worker still owns the scope for
+    // the turn that is starting. `invalidate_scope` clears it, and without it
+    // `return_agent` would discard the fresh session as stale after its first
+    // turn (measured on DEV 2026-12-04: one extra session per swap).
+    let owner = state.scope_owner_generations.get(scope).copied();
+    let dropped = state.invalidate_scope(scope);
+    if let Some(generation) = owner {
+        state
+            .scope_owner_generations
+            .insert(scope.clone(), generation);
+    }
+    dropped
 }
 
 impl SessionState {
@@ -2538,7 +2552,7 @@ pub async fn run_prompt_task(
     if let PromptSource::Channel(scope) = &source {
         if replace_if_skill_changed(&mut agent.state, scope, (ctx.skill_generation)()) {
             tracing::info!(
-                target: "pool::session",
+                
                 channel_id = %scope.channel_id(),
                 scope = %scope.telemetry_label(),
                 "the installed skill changed since this session began; starting a fresh session"
@@ -5825,6 +5839,21 @@ mod tests {
         assert!(
             !replace_if_skill_changed(&mut st, &conv(ch), 4),
             "no session: nothing to do"
+        );
+    }
+
+    #[test]
+    fn replacing_a_session_keeps_the_scope_owner_fence() {
+        let ch = Uuid::new_v4();
+        let mut st = SessionState::default();
+        st.sessions.insert(conv(ch), "s".into());
+        st.set_scope_owner_generation(conv(ch), 7);
+        st.skill_generations.insert(conv(ch), 1);
+        assert!(replace_if_skill_changed(&mut st, &conv(ch), 2));
+        assert_eq!(
+            st.scope_owner_generations.get(&conv(ch)),
+            Some(&7),
+            "the worker still owns the scope for the turn that is starting"
         );
     }
 
