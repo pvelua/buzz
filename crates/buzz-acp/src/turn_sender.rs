@@ -368,22 +368,32 @@ async fn watch_capabilities(url: String, flag: std::sync::Arc<std::sync::atomic:
             return;
         }
     };
+    let mut first = true;
     loop {
-        let on = match http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => r
-                .json::<serde_json::Value>()
-                .await
-                .map(|b| lists_capability(&b, CAP_OUTCOME_SUPERSEDED))
-                .unwrap_or(false),
-            _ => false,
+        let (on, why) = match http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+                Ok(b) => (lists_capability(&b, CAP_OUTCOME_SUPERSEDED), String::new()),
+                Err(e) => (false, format!("unreadable body: {e}")),
+            },
+            Ok(r) => (false, format!("HTTP {}", r.status())),
+            Err(e) => (false, format!("unreachable: {e}")),
         };
         let was = flag.swap(on, std::sync::atomic::Ordering::Relaxed);
-        if was != on {
-            tracing::info!(
-                "turn observation: ENGRAM {} {CAP_OUTCOME_SUPERSEDED}",
-                if on { "accepts" } else { "does not accept" }
-            );
+        if first || was != on {
+            if why.is_empty() {
+                tracing::info!(
+                    url = %url,
+                    "turn observation: ENGRAM {} {CAP_OUTCOME_SUPERSEDED}",
+                    if on { "accepts" } else { "does not accept" }
+                );
+            } else {
+                tracing::warn!(
+                    url = %url,
+                    "turn observation: capability check failed ({why}); superseded off until the next check"
+                );
+            }
         }
+        first = false;
         tokio::time::sleep(CAPABILITY_REFRESH).await;
     }
 }
