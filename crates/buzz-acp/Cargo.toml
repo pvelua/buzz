@@ -49,7 +49,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # IDs
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 chrono = { workspace = true }
 
 # URL parsing

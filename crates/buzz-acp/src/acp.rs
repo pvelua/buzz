@@ -1448,6 +1448,7 @@ impl AcpClient {
             u64,
             SteerTransport,
             tokio::sync::oneshot::Sender<crate::pool::SteerAck>,
+            Vec<String>,
         )> = None;
 
         let now = Instant::now();
@@ -1473,7 +1474,7 @@ impl AcpClient {
             // exists). Check the classified deadline here so a steady-
             // stream agent is still bounded.
             if Instant::now() >= next_deadline {
-                if let Some((_, _, ack_tx)) = pending_steer.take() {
+                if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                     // Prompt is timing out — release the withheld event via
                     // PromptCompletedNeutral (no fallback signal: there is
                     // no in-flight turn to signal once we return, and
@@ -1575,7 +1576,7 @@ impl AcpClient {
                             );
                             match self.write_ndjson(&msg).await {
                                 Ok(()) => {
-                                    pending_steer = Some((id, transport, req.ack_tx));
+                                    pending_steer = Some((id, transport, req.ack_tx, req.event_ids));
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -1598,7 +1599,7 @@ impl AcpClient {
                     // would catch this anyway, but firing the deadline arm
                     // here makes the wakeup immediate (no extra reader poll
                     // round-trip when stdout is idle).
-                    if let Some((_, _, ack_tx)) = pending_steer.take() {
+                    if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
                     if idle_fires_first {
@@ -1622,13 +1623,13 @@ impl AcpClient {
 
             match read_result {
                 None => {
-                    if let Some((_, _, ack_tx)) = pending_steer.take() {
+                    if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
                     return Err(AcpError::AgentExited);
                 }
                 Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
-                    if let Some((_, _, ack_tx)) = pending_steer.take() {
+                    if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
                     return Err(AcpError::Protocol(
@@ -1636,7 +1637,7 @@ impl AcpClient {
                     ));
                 }
                 Some(Err(e)) => {
-                    if let Some((_, _, ack_tx)) = pending_steer.take() {
+                    if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                         let _ = ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                     }
                     return Err(AcpError::Io(std::io::Error::other(e)));
@@ -1679,13 +1680,13 @@ impl AcpClient {
                     // share the `no method` guard.
                     if let Some(id) = msg.get("id") {
                         if msg.get("method").is_none() {
-                            if let Some((steer_id, _, _)) = pending_steer.as_ref() {
+                            if let Some((steer_id, _, _, _)) = pending_steer.as_ref() {
                                 if *id == serde_json::json!(*steer_id) {
                                     // Take the ack_tx out and route the
                                     // response. We do not return — keep
                                     // reading until the prompt response
                                     // arrives.
-                                    let (_, transport, ack_tx) =
+                                    let (_, transport, ack_tx, steered) =
                                         pending_steer.take().expect("just checked");
                                     let ack = if let Some(error) = msg.get("error") {
                                         let code = error
@@ -1779,19 +1780,24 @@ impl AcpClient {
                                             }
                                         }
                                     };
+                                    // Seam v1.22 §3 [v3]: an accepted steer took these events into
+                                    // the running turn; name them on its record.
+                                    if matches!(ack, crate::pool::SteerAck::Success { .. }) {
+                                        self.turn_record.add_steered(&steered);
+                                    }
                                     let _ = ack_tx.send(ack);
                                     continue;
                                 }
                             }
                             if *id == serde_json::json!(expected_id) {
                                 if let Some(error) = msg.get("error") {
-                                    if let Some((_, _, ack_tx)) = pending_steer.take() {
+                                    if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                                         let _ = ack_tx
                                             .send(crate::pool::SteerAck::PromptCompletedNeutral);
                                     }
                                     return Err(agent_error_from_json(error));
                                 }
-                                if let Some((_, _, ack_tx)) = pending_steer.take() {
+                                if let Some((_, _, ack_tx, _)) = pending_steer.take() {
                                     let _ =
                                         ack_tx.send(crate::pool::SteerAck::PromptCompletedNeutral);
                                 }
@@ -3889,6 +3895,7 @@ mod tests {
                 .send(crate::pool::SteerRequest {
                     prompt_blocks: vec!["test steer body".into()],
                     ack_tx,
+                    event_ids: vec![],
                 })
                 .await
                 .expect("steer_tx send should succeed");
@@ -3930,6 +3937,50 @@ mod tests {
     /// id (0), and `Success` only fires if the read loop matched that
     /// id to its `pending_steer` entry.
     #[tokio::test]
+    async fn an_accepted_steer_names_its_events_on_the_running_turn() {
+        // Seam v1.22 §3 [v3]: measured on DEV 2026-12-04, an accepted steer
+        // dropped its event from the queue and no record named it.
+        let script = "sleep 0.5; \
+                      echo '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"stopReason\":\"end_turn\"}}'; \
+                      sleep 10";
+        let mut client = spawn_script(script).await;
+        let update = session_info_update_msg(Some(serde_json::json!("run-42")));
+        let _ = client.handle_session_update(&update);
+        client.turn_record.begin_turn("sess-test");
+
+        let (steer_tx, steer_rx) = tokio::sync::mpsc::channel::<crate::pool::SteerRequest>(1);
+        client.install_steer_rx(steer_rx);
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<crate::pool::SteerAck>();
+        let send_task = tokio::spawn(async move {
+            steer_tx
+                .send(crate::pool::SteerRequest {
+                    prompt_blocks: vec!["steer".into()],
+                    ack_tx,
+                    event_ids: vec!["ab".repeat(32)],
+                })
+                .await
+                .expect("send");
+        });
+        let max_dur = std::time::Duration::from_secs(10);
+        let _ = client
+            .read_until_response_with_idle_timeout(
+                "sess-test",
+                999,
+                std::time::Duration::from_secs(2),
+                tokio::time::Instant::now() + max_dur,
+                max_dur,
+            )
+            .await;
+        send_task.await.expect("send_task");
+        assert!(matches!(
+            ack_rx.await.expect("ack"),
+            crate::pool::SteerAck::Success { .. }
+        ));
+        let obs = client.turn_record.take().expect("a turn was open");
+        assert_eq!(obs.steered_event_ids, vec!["ab".repeat(32)]);
+    }
+
+    #[tokio::test]
     async fn native_steer_with_active_run_id_routes_response_to_ack() {
         // Script: pause briefly so the test task can install the steer
         // and we can be sure the response doesn't race ahead of the
@@ -3958,6 +4009,7 @@ mod tests {
                 .send(crate::pool::SteerRequest {
                     prompt_blocks: vec!["test steer body".into()],
                     ack_tx,
+                    event_ids: vec![],
                 })
                 .await
                 .expect("steer_tx send should succeed");
@@ -4030,6 +4082,7 @@ mod tests {
                 .send(crate::pool::SteerRequest {
                     prompt_blocks: vec!["steer body".into()],
                     ack_tx,
+                    event_ids: vec![],
                 })
                 .await
                 .expect("steer_tx send should succeed");
@@ -4104,6 +4157,7 @@ mod tests {
                 .send(crate::pool::SteerRequest {
                     prompt_blocks: vec!["steer body".into()],
                     ack_tx,
+                    event_ids: vec![],
                 })
                 .await
                 .expect("steer_tx send should succeed");
@@ -4354,6 +4408,7 @@ mod tests {
                 .send(crate::pool::SteerRequest {
                     prompt_blocks: vec!["steer body".into()],
                     ack_tx,
+                    event_ids: vec![],
                 })
                 .await
                 .expect("steer_tx send should succeed");
@@ -4407,6 +4462,7 @@ mod tests {
                 .send(crate::pool::SteerRequest {
                     prompt_blocks: vec!["steer body".into()],
                     ack_tx,
+                    event_ids: vec![],
                 })
                 .await
                 .expect("steer_tx send should succeed");

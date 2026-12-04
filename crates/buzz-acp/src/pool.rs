@@ -573,6 +573,10 @@ pub struct SteerRequest {
     pub prompt_blocks: Vec<String>,
     /// Oneshot for the read loop to report the outcome.
     pub ack_tx: tokio::sync::oneshot::Sender<SteerAck>,
+    /// The Buzz events this steer carries (seam v1.22 §3 [v3]): recorded on
+    /// the running turn when the agent accepts the steer, so the turn record
+    /// names them in `merged_event_ids`.
+    pub event_ids: Vec<String>,
 }
 
 /// Why a mid-turn steer failed, on either transport
@@ -2914,6 +2918,7 @@ pub async fn run_prompt_task(
                         &session_id,
                         &format!("{turn_id}:initial"),
                         Some(acp_stop_to_core(&stop_reason)),
+                        crate::turn_payload::CancelCause::None,
                     )
                     .await;
                 }
@@ -2949,6 +2954,7 @@ pub async fn run_prompt_task(
                                 &session_id,
                                 &format!("{turn_id}:initial"),
                                 Some(acp_stop_to_core(&stop_reason)),
+                                crate::turn_payload::CancelCause::Timeout,
                             )
                             .await;
                             agent.state.invalidate(&source);
@@ -3298,6 +3304,11 @@ pub async fn run_prompt_task(
                                     &session_id,
                                     &turn_id,
                                     Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+                                    if retry_batch.is_some() {
+                                        crate::turn_payload::CancelCause::Superseded
+                                    } else {
+                                        crate::turn_payload::CancelCause::None
+                                    },
                                 )
                                 .await;
                                 send_prompt_result(
@@ -3334,6 +3345,7 @@ pub async fn run_prompt_task(
                                     &session_id,
                                     &turn_id,
                                     Some(buzz_core::agent_turn_metric::StopReason::Error),
+                                    crate::turn_payload::CancelCause::None,
                                 )
                                 .await;
                                 send_prompt_result(
@@ -3400,6 +3412,7 @@ pub async fn run_prompt_task(
                             &session_id,
                             &turn_id,
                             Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
+                            crate::turn_payload::CancelCause::None,
                         )
                         .await;
                         send_prompt_result(
@@ -3475,6 +3488,7 @@ pub async fn run_prompt_task(
                 &session_id,
                 &turn_id,
                 Some(core_stop),
+                crate::turn_payload::CancelCause::None,
             )
             .await;
 
@@ -3498,6 +3512,7 @@ pub async fn run_prompt_task(
                 &session_id,
                 &turn_id,
                 Some(buzz_core::agent_turn_metric::StopReason::Error),
+                crate::turn_payload::CancelCause::None,
             )
             .await;
             send_prompt_result(
@@ -3530,6 +3545,7 @@ pub async fn run_prompt_task(
                         &session_id,
                         &turn_id,
                         Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+                        crate::turn_payload::CancelCause::Timeout,
                     )
                     .await;
                     // Timeout triggers respawn in handle_prompt_result —
@@ -3558,6 +3574,7 @@ pub async fn run_prompt_task(
                         &session_id,
                         &turn_id,
                         Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        crate::turn_payload::CancelCause::None,
                     )
                     .await;
                     send_prompt_result(
@@ -3583,6 +3600,7 @@ pub async fn run_prompt_task(
                         &session_id,
                         &turn_id,
                         Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        crate::turn_payload::CancelCause::None,
                     )
                     .await;
                     send_prompt_result(
@@ -3612,6 +3630,7 @@ pub async fn run_prompt_task(
                 &session_id,
                 &turn_id,
                 Some(buzz_core::agent_turn_metric::StopReason::Error),
+                crate::turn_payload::CancelCause::None,
             )
             .await;
             send_prompt_result(
@@ -3639,6 +3658,7 @@ pub async fn run_prompt_task(
                 &session_id,
                 &turn_id,
                 Some(buzz_core::agent_turn_metric::StopReason::Error),
+                crate::turn_payload::CancelCause::None,
             )
             .await;
             send_prompt_result(
@@ -5372,26 +5392,66 @@ pub(crate) fn build_turn_metric_counts(
 /// The record's batch half: the trigger is the newest event (the one that
 /// woke the turn), and the episode is its thread root, or the trigger itself
 /// when it is top-level (it opens the thread, as `SessionScope::derive` says).
+///
+/// Seam v1.22 §3: a batch that carries a cancelled turn's events (a rejected
+/// steer or an interrupt, requeued) belongs to THAT task. `cancelled_events`
+/// holds the cancelled turn's events oldest first and `events` only what
+/// arrived since, so the trigger is the last cancelled event (the cancelled
+/// turn's own), the episode follows the first one (the message that started
+/// the task, which holds across a double cancel), and the new arrivals are
+/// listed in `merged_event_ids`. Measured on DEV 2026-12-04: without this the
+/// retry is filed under the newcomer's episode.
 fn turn_facts_for(
     batch: Option<&FlushBatch>,
     channel_id: Option<Uuid>,
 ) -> crate::turn_payload::TurnFacts {
-    let last = batch.and_then(|b| b.events.last());
-    let trigger_event_id = last.map(|be| be.event.id.to_hex());
+    let requeued = batch.filter(|b| !b.cancelled_events.is_empty());
+    let (trigger, episode_source, merged_event_ids) = match requeued {
+        Some(b) => (
+            b.cancelled_events.last(),
+            b.cancelled_events.first(),
+            b.events.iter().map(|be| be.event.id.to_hex()).collect(),
+        ),
+        None => {
+            let last = batch.and_then(|b| b.events.last());
+            (last, last, Vec::new())
+        }
+    };
+    let trigger_event_id = trigger.map(|be| be.event.id.to_hex());
     let episode_ref = batch
         .and_then(|b| b.scope.root_event_id().map(str::to_string))
         .or_else(|| {
-            last.and_then(|be| crate::queue::parse_thread_tags(&be.event).root_event_id)
+            episode_source
+                .and_then(|be| crate::queue::parse_thread_tags(&be.event).root_event_id)
                 .map(|r| r.to_ascii_lowercase())
         })
-        .or_else(|| trigger_event_id.clone());
+        .or_else(|| episode_source.map(|be| be.event.id.to_hex()));
     crate::turn_payload::TurnFacts {
         trigger_event_id,
         episode_ref,
         channel_id: channel_id.map(|c| c.to_string()),
         // The SAME event as `trigger_event_id`, so the text and the id never
         // describe two different messages in a batched turn.
-        trigger_text: last.map(|be| be.event.content.clone()),
+        trigger_text: trigger.map(|be| be.event.content.clone()),
+        merged_event_ids,
+    }
+}
+
+/// The record's `outcome` given why the turn was cancelled (seam v1.22 §3
+/// [v3]): `superseded` for a requeued control-signal cancel, but only while
+/// ENGRAM accepts it (else the mapped value, since an unknown outcome is a
+/// 422 and loses the record); `error` for a timeout cancel; otherwise the
+/// stop-reason mapping.
+fn outcome_for(
+    cause: crate::turn_payload::CancelCause,
+    mapped: crate::turn_payload::TurnOutcome,
+    accepts_superseded: bool,
+) -> crate::turn_payload::TurnOutcome {
+    use crate::turn_payload::{CancelCause, TurnOutcome};
+    match cause {
+        CancelCause::Superseded if accepts_superseded => TurnOutcome::Superseded,
+        CancelCause::Timeout => TurnOutcome::Error,
+        _ => mapped,
     }
 }
 
@@ -5408,6 +5468,7 @@ async fn finish_turn(
     session_id: &str,
     turn_id: &str,
     stop_reason: Option<buzz_core::agent_turn_metric::StopReason>,
+    cause: crate::turn_payload::CancelCause,
 ) {
     let usage = agent.acp.take_turn_usage();
     let observed = agent.acp.take_turn_record();
@@ -5421,8 +5482,13 @@ async fn finish_turn(
             crate::engram_skill::trouble(),
             Some(crate::engram_skill::SkillTrouble::Degraded { .. })
         );
-        let outcome =
+        // Seam v1.22 §3 [v3]: only the pool knows why a cancelled turn ended.
+        // `superseded` is sent only while ENGRAM accepts it (else today's
+        // mapping), because an unknown outcome is a 422 and a 422 loses the
+        // record.
+        let mapped =
             crate::turn_payload::turn_outcome(obs.stop_reason.as_deref(), failed, degraded);
+        let outcome = outcome_for(cause, mapped, observation.accepts_superseded());
         log_self_assessment(&obs);
         // `raw.posted` (seam v1.21 §1) needs the sent events FETCHED BACK from
         // the relay, so the record is finished in its own task: a slow relay
@@ -8633,6 +8699,7 @@ done"#;
             project: "project:b5cb944650f21b76".into(),
             build: Some("1.4.0".into()),
             trigger_text: false,
+            superseded_ok: Default::default(),
         };
         let (trigger, channel_id) = run_one(Some(observation)).await;
         for _ in 0..200 {
@@ -8646,7 +8713,12 @@ done"#;
         assert_eq!(bodies.len(), 1, "exactly one record per turn");
         let v: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
         assert_eq!(v["harness"], "buzz-acp");
-        assert_eq!(v["session_id"], "observed-session");
+        assert_eq!(
+            v["agent_session_id"], "observed-session",
+            "the agent's id rides beside buzz-acp's (seam v1.22 §1)"
+        );
+        let sid = uuid::Uuid::parse_str(v["session_id"].as_str().unwrap()).unwrap();
+        assert_eq!(sid.get_version_num(), 7, "session_id is buzz-acp's UUIDv7");
         assert_eq!(v["turn_seq"], 1);
         assert_eq!(v["trigger_event_id"], trigger);
         assert_eq!(
@@ -8729,6 +8801,107 @@ done"#;
         assert_eq!(
             facts.trigger_text.as_deref(),
             Some("@BE Coder no -- the date is wrong.\nFix it.")
+        );
+    }
+
+    // ── seam v1.22 §3: a requeued batch keeps the task's episode ──────────
+
+    fn batch_event(ev: nostr::Event) -> crate::queue::BatchEvent {
+        crate::queue::BatchEvent {
+            event: ev,
+            prompt_tag: "test".into(),
+            received_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_requeued_batch_keeps_the_cancelled_tasks_trigger_and_episode() {
+        // Measured on DEV 2026-12-04: task B1, then B2 interrupts it. The
+        // retry batch carries B1 as cancelled_events and only B2 as events.
+        let ch = Uuid::new_v4();
+        let keys = Keys::generate();
+        let b1 = EventBuilder::new(Kind::Custom(9), "@BE Coder the inventory")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let b2 = EventBuilder::new(Kind::Custom(9), "@BE Coder also the largest file")
+            .sign_with_keys(&keys)
+            .unwrap();
+        let (b1_id, b2_id) = (b1.id.to_hex(), b2.id.to_hex());
+        let mut batch = batch_with_scope(SessionScope::Conversation { channel_id: ch }, b2);
+        batch.cancelled_events = vec![batch_event(b1)];
+        let facts = turn_facts_for(Some(&batch), Some(ch));
+        assert_eq!(
+            facts.trigger_event_id.as_deref(),
+            Some(b1_id.as_str()),
+            "the task's own trigger"
+        );
+        assert_eq!(
+            facts.episode_ref.as_deref(),
+            Some(b1_id.as_str()),
+            "not the newcomer's episode"
+        );
+        assert_eq!(
+            facts.trigger_text.as_deref(),
+            Some("@BE Coder the inventory")
+        );
+        assert_eq!(facts.merged_event_ids, vec![b2_id]);
+    }
+
+    #[test]
+    fn a_double_cancel_follows_the_first_event_for_the_episode_and_the_last_for_the_trigger() {
+        let ch = Uuid::new_v4();
+        let keys = Keys::generate();
+        let mk = |t: &str| {
+            EventBuilder::new(Kind::Custom(9), t)
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        let (task, second, newest) = (mk("task"), mk("second"), mk("newest"));
+        let (task_id, second_id) = (task.id.to_hex(), second.id.to_hex());
+        let mut batch = batch_with_scope(SessionScope::Conversation { channel_id: ch }, newest);
+        batch.cancelled_events = vec![batch_event(task), batch_event(second)];
+        let facts = turn_facts_for(Some(&batch), Some(ch));
+        assert_eq!(facts.episode_ref.as_deref(), Some(task_id.as_str()));
+        assert_eq!(facts.trigger_event_id.as_deref(), Some(second_id.as_str()));
+    }
+
+    #[test]
+    fn a_batch_without_cancelled_events_keeps_todays_rule_and_merges_nothing() {
+        let ch = Uuid::new_v4();
+        let ev = signed_event_with_tags(vec![]);
+        let id = ev.id.to_hex();
+        let facts = turn_facts_for(
+            Some(&batch_with_scope(
+                SessionScope::Conversation { channel_id: ch },
+                ev,
+            )),
+            Some(ch),
+        );
+        assert_eq!(facts.trigger_event_id.as_deref(), Some(id.as_str()));
+        assert!(facts.merged_event_ids.is_empty());
+    }
+
+    // ── seam v1.22 §3 [v3]: the outcome of a cancelled turn ──────────────
+
+    #[test]
+    fn a_requeued_cancel_is_superseded_only_while_engram_accepts_it() {
+        use crate::turn_payload::{CancelCause, TurnOutcome};
+        assert_eq!(
+            outcome_for(CancelCause::Superseded, TurnOutcome::Answered, true),
+            TurnOutcome::Superseded
+        );
+        assert_eq!(
+            outcome_for(CancelCause::Superseded, TurnOutcome::Answered, false),
+            TurnOutcome::Answered,
+            "an older ENGRAM 422s the value and a 422 loses the record"
+        );
+        assert_eq!(
+            outcome_for(CancelCause::Timeout, TurnOutcome::Answered, false),
+            TurnOutcome::Error
+        );
+        assert_eq!(
+            outcome_for(CancelCause::None, TurnOutcome::Degraded, true),
+            TurnOutcome::Degraded
         );
     }
 

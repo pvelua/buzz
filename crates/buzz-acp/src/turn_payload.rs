@@ -31,6 +31,24 @@ pub(crate) enum TurnOutcome {
     Refused,
     Degraded,
     Error,
+    /// Seam v1.22 §3 [v3]: a control signal (a rejected steer, an interrupt)
+    /// cancelled the turn and its events were requeued into a retry, so the
+    /// work goes on in the next turn. Sent only while ENGRAM's `seam_accepts`
+    /// lists `turn_outcome_superseded`: an older ENGRAM refuses the value with
+    /// a 422, and a 422 is not retried, so the whole record would be lost.
+    Superseded,
+}
+
+/// Why a turn ended in a cancel, as only the pool knows it (seam v1.22 §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelCause {
+    /// Not cancelled, or cancelled in a way that keeps today's mapping
+    /// (an explicit stop that discards the batch).
+    None,
+    /// A control signal cancelled it and the batch was requeued.
+    Superseded,
+    /// An idle timeout or the turn cap cancelled it.
+    Timeout,
 }
 
 impl TurnOutcome {
@@ -40,6 +58,7 @@ impl TurnOutcome {
             Self::Refused => "refused",
             Self::Degraded => "degraded",
             Self::Error => "error",
+            Self::Superseded => "superseded",
         }
     }
 }
@@ -91,6 +110,8 @@ pub(crate) struct TurnContext {
     /// `raw.trigger_text`: the trigger message's text as received, present
     /// only when the agent's switch is on and the turn had a trigger.
     pub trigger_text: Option<String>,
+    /// Seam v1.22 §3: from the batch (a requeued retry's new arrivals).
+    pub merged_event_ids: Vec<String>,
 }
 
 /// A turn record serialised once. The sender holds these bytes until
@@ -158,7 +179,13 @@ pub(crate) fn build_record(
 ) -> serde_json::Value {
     use serde_json::{json, Value};
 
-    let usage = usage.filter(|u| u.session_id == ctx.session_id);
+    // The usage tracker knows the AGENT's session id (Goose's); since seam
+    // v1.22 §1 `ctx.session_id` is buzz-acp's own UUIDv7, so match on the
+    // agent id when there is one, or every record would lose its tokens.
+    let usage = usage.filter(|u| match obs.agent_session_id.as_deref() {
+        Some(agent_sid) => u.session_id == agent_sid,
+        None => u.session_id == ctx.session_id,
+    });
     let reliable = usage.filter(|u| u.delta_reliable);
     let usage_obj = json!({
         "input_tokens": reliable.and_then(|u| u.turn_input_tokens),
@@ -219,6 +246,27 @@ pub(crate) fn build_record(
     if let Some(skill) = &obs.skill {
         record["skill"] = skill.to_json();
     }
+    // Seam v1.22 §1: `session_id` above is buzz-acp's own UUIDv7; the agent's
+    // id for the same session rides beside it, never as a key.
+    if let Some(agent_sid) = &obs.agent_session_id {
+        record["agent_session_id"] = Value::String(agent_sid.clone());
+    }
+    // §2: everything this session has loaded so far, absent from an older
+    // sender, `[]` when nothing yet.
+    if let Some(loaded) = &obs.session_loaded {
+        record["session_loaded"] = Value::Array(loaded.iter().map(|l| l.to_json()).collect());
+    }
+    // §3: a requeued batch's new arrivals, then events an accepted steer took
+    // into this turn; absent when there are none.
+    let merged: Vec<Value> = ctx
+        .merged_event_ids
+        .iter()
+        .chain(obs.steered_event_ids.iter())
+        .map(|id| Value::String(id.clone()))
+        .collect();
+    if !merged.is_empty() {
+        record["merged_event_ids"] = Value::Array(merged);
+    }
     if let Some(delivered) = delivered(ctx, obs) {
         record["delivered"] = delivered;
         if let Some(assessment) = self_assessment(obs) {
@@ -276,6 +324,9 @@ pub(crate) struct TurnFacts {
     /// The `content` of the event `trigger_event_id` names, verbatim. Always
     /// captured; whether it is SENT is the agent's switch.
     pub trigger_text: Option<String>,
+    /// Seam v1.22 §3: the new arrivals of a batch that carries a cancelled
+    /// turn's events, in arrival order. Empty on every other batch.
+    pub merged_event_ids: Vec<String>,
 }
 
 /// What the harness knows about itself for this record.
@@ -316,6 +367,7 @@ pub(crate) fn record_for_turn(
             .send_trigger_text
             .then(|| facts.trigger_text.clone())
             .flatten(),
+        merged_event_ids: facts.merged_event_ids.clone(),
     };
     serialize_record(&build_record(&ctx, obs, usage))
 }
@@ -340,6 +392,7 @@ mod tests {
             episode_ref: Some("ef".repeat(32)),
             channel_id: Some("7dfc1946-10d3-4497-8080-94db7575fc70".into()),
             trigger_text: Some("@BE Coder please fix the date".into()),
+            merged_event_ids: Vec::new(),
         };
         let harness = HarnessFacts {
             project: "project:b5cb944650f21b76",
@@ -350,7 +403,9 @@ mod tests {
         };
         let bytes = record_for_turn(&harness, &facts, &obs, None, TurnOutcome::Answered, ended);
         let v: serde_json::Value = serde_json::from_slice(bytes.as_bytes()).unwrap();
-        assert_eq!(v["session_id"], "20261117_1");
+        assert_eq!(v["agent_session_id"], "20261117_1");
+        let sid = uuid::Uuid::parse_str(v["session_id"].as_str().unwrap()).unwrap();
+        assert_eq!(sid.get_version_num(), 7);
         assert_eq!(v["turn_seq"], 2);
         assert_eq!(v["harness_version"], "1.57.0+buzz.1.4.0");
         assert_eq!(v["project_id"], "project:b5cb944650f21b76");
@@ -412,6 +467,7 @@ mod tests {
             channel_id: Some("7dfc1946-10d3-4497-8080-94db7575fc70".into()),
             outcome: TurnOutcome::Answered,
             trigger_text: None,
+            merged_event_ids: Vec::new(),
         }
     }
 
@@ -517,6 +573,65 @@ mod tests {
                 "parts": [],
             })
         );
+    }
+
+    // ── seam v1.22 ──────────────────────────────────────────────────────
+
+    #[test]
+    fn v1_22_fields_are_sent_and_absent_when_empty() {
+        let mut obs = observed();
+        obs.agent_session_id = Some("20261204_1".into());
+        obs.session_loaded = Some(vec![crate::turn_record::LoadedEntry {
+            name: "buzz-coder".into(),
+            turn_seq: 1,
+            via: "load_skill",
+        }]);
+        let v = build_record(&ctx(), &obs, None);
+        assert_eq!(v["agent_session_id"], "20261204_1");
+        assert_eq!(
+            v["session_loaded"],
+            json!([{"name": "buzz-coder", "turn_seq": 1, "via": "load_skill"}])
+        );
+        assert!(
+            v.get("merged_event_ids").is_none(),
+            "absent on a turn with nothing merged"
+        );
+
+        obs.session_loaded = Some(Vec::new());
+        let v = build_record(&ctx(), &obs, None);
+        assert_eq!(v["session_loaded"], json!([]), "[] = nothing loaded yet");
+    }
+
+    #[test]
+    fn merged_event_ids_list_requeued_arrivals_then_accepted_steers() {
+        let mut obs = observed();
+        obs.steered_event_ids = vec!["s".repeat(64)];
+        let mut c = ctx();
+        c.merged_event_ids = vec!["r".repeat(64)];
+        let v = build_record(&c, &obs, None);
+        assert_eq!(
+            v["merged_event_ids"],
+            json!(["r".repeat(64), "s".repeat(64)])
+        );
+    }
+
+    #[test]
+    fn usage_is_matched_on_the_agent_session_id() {
+        let mut obs = observed();
+        obs.session_id = "0193-uuid".into();
+        obs.agent_session_id = Some("20261117_1".into());
+        let mut c = ctx();
+        c.session_id = "0193-uuid".into();
+        let v = build_record(&c, &obs, Some(&usage("20261117_1", true)));
+        assert!(
+            !v["usage"]["input_tokens"].is_null(),
+            "tokens survive the new session_id"
+        );
+    }
+
+    #[test]
+    fn superseded_is_a_new_outcome_value() {
+        assert_eq!(TurnOutcome::Superseded.as_str(), "superseded");
     }
 
     // ── seam v1.21: raw.posted and skill.parts ─────────────────────────
@@ -683,6 +798,7 @@ mod tests {
             episode_ref: None,
             channel_id: Some(OWN.into()),
             trigger_text: text.map(str::to_string),
+            merged_event_ids: Vec::new(),
         }
     }
 

@@ -271,6 +271,10 @@ pub(crate) struct Observation {
     pub build: Option<String>,
     /// Send `raw.trigger_text` (see [`ObservationConfig::trigger_text`]).
     pub trigger_text: bool,
+    /// Whether ENGRAM's `seam_accepts` currently lists
+    /// `turn_outcome_superseded` (seam v1.22 §3 [v3]), refreshed hourly by
+    /// [`watch_capabilities`]. False until read, and on any failure.
+    pub superseded_ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Observation {
@@ -306,12 +310,81 @@ impl Observation {
             build.as_deref().unwrap_or("unknown"),
             if trigger_text { "on" } else { "off" }
         );
+        let superseded_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::spawn(watch_capabilities(
+            version_url(&endpoint),
+            superseded_ok.clone(),
+        ));
         Some(Self {
             sender,
             project,
             build,
             trigger_text,
+            superseded_ok,
         })
+    }
+
+    /// Whether `outcome: superseded` may be sent (seam v1.22 §3 [v3]).
+    pub fn accepts_superseded(&self) -> bool {
+        self.superseded_ok
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The capability a `superseded` outcome needs (seam v1.22 §3 [v3]).
+pub(crate) const CAP_OUTCOME_SUPERSEDED: &str = "turn_outcome_superseded";
+
+/// How often ENGRAM's capabilities are re-read. A deploy of either side is
+/// picked up within the hour; until then the safe mapping is used.
+const CAPABILITY_REFRESH: Duration = Duration::from_secs(3600);
+
+/// `…/api/agent-turns` → `…/api/version` (unauthenticated on ENGRAM).
+pub(crate) fn version_url(endpoint: &str) -> String {
+    let base = endpoint.trim_end_matches('/');
+    match base.strip_suffix("/api/agent-turns") {
+        Some(root) => format!("{root}/api/version"),
+        None => format!("{base}/../version"),
+    }
+}
+
+/// Whether a `/api/version` body lists `cap` in `seam_accepts`.
+pub(crate) fn lists_capability(body: &serde_json::Value, cap: &str) -> bool {
+    body.get("seam_accepts")
+        .and_then(|a| a.as_array())
+        .is_some_and(|a| a.iter().any(|c| c.as_str() == Some(cap)))
+}
+
+/// Read ENGRAM's `seam_accepts` now and every hour. Any failure leaves the
+/// flag off: sending a value ENGRAM refuses would lose the record, while the
+/// fallback only loses a distinction.
+async fn watch_capabilities(url: String, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let http = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("turn observation: no capability check ({e}); superseded off");
+            return;
+        }
+    };
+    loop {
+        let on = match http.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r
+                .json::<serde_json::Value>()
+                .await
+                .map(|b| lists_capability(&b, CAP_OUTCOME_SUPERSEDED))
+                .unwrap_or(false),
+            _ => false,
+        };
+        let was = flag.swap(on, std::sync::atomic::Ordering::Relaxed);
+        if was != on {
+            tracing::info!(
+                "turn observation: ENGRAM {} {CAP_OUTCOME_SUPERSEDED}",
+                if on { "accepts" } else { "does not accept" }
+            );
+        }
+        tokio::time::sleep(CAPABILITY_REFRESH).await;
     }
 }
 
@@ -435,6 +508,30 @@ fn log_disposition(turn: &str, d: &Disposition, status: u16, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_url_is_beside_agent_turns() {
+        assert_eq!(
+            version_url("https://engram-dev.pvelua.net/api/agent-turns"),
+            "https://engram-dev.pvelua.net/api/version"
+        );
+        assert_eq!(
+            version_url("https://e.net/api/agent-turns/"),
+            "https://e.net/api/version"
+        );
+    }
+
+    #[test]
+    fn superseded_needs_the_capability_listed() {
+        let yes = serde_json::json!({"seam_accepts": ["reactions", "turn_outcome_superseded"]});
+        let no = serde_json::json!({"seam_accepts": ["reactions", "turn_posted"]});
+        assert!(lists_capability(&yes, CAP_OUTCOME_SUPERSEDED));
+        assert!(!lists_capability(&no, CAP_OUTCOME_SUPERSEDED));
+        assert!(
+            !lists_capability(&serde_json::json!({}), CAP_OUTCOME_SUPERSEDED),
+            "older ENGRAM: off"
+        );
+    }
     use std::collections::HashMap;
     use std::sync::Mutex;
 

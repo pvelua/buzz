@@ -96,6 +96,37 @@ pub(crate) struct TurnObservation {
     /// fetch has run, and then always `Some` (`[]` for a turn that sent
     /// nothing), so a new sender is told from an old one by presence.
     pub posted: Option<Vec<PostedMessage>>,
+    /// Seam v1.22 §1: the agent's own id for this session (Goose's
+    /// `YYYYMMDD_N`). `session_id` above is buzz-acp's UUIDv7 for it.
+    pub agent_session_id: Option<String>,
+    /// Seam v1.22 §2: what this session has loaded up to and including this
+    /// turn. `None` until the turn is taken.
+    pub session_loaded: Option<Vec<LoadedEntry>>,
+    /// Seam v1.22 §3 [v3]: events an accepted steer took into this turn, in
+    /// arrival order.
+    pub steered_event_ids: Vec<String>,
+}
+
+/// One `session_loaded` entry (seam v1.22 §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedEntry {
+    pub name: String,
+    pub turn_seq: u64,
+    /// `load_skill`, or `get_assigned_skill` (whose result is the whole
+    /// composed skill, so it counts as loading every part; Igor 2026-12-04).
+    pub via: &'static str,
+}
+
+impl LoadedEntry {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"name": self.name, "turn_seq": self.turn_seq, "via": self.via})
+    }
+}
+
+/// A fresh, time-ordered session id (seam v1.22 §1: unique across agents,
+/// hosts, deploys and customers; ENGRAM never parses it).
+pub(crate) fn mint_session_id() -> String {
+    uuid::Uuid::now_v7().to_string()
 }
 
 /// One `raw.posted` entry (seam v1.21 §1). Everything but `event_id` comes
@@ -261,6 +292,14 @@ pub(crate) struct TurnRecorder {
     /// Last `turn_seq` handed out, per session id. A process restart starts
     /// again at 1; ENGRAM's key carries `trigger_event_id` for that reason.
     seqs: HashMap<String, u64>,
+    /// Seam v1.22 §1: agent session id -> buzz-acp's UUIDv7 for it, minted
+    /// the first time the session takes a turn.
+    harness_ids: HashMap<String, String>,
+    /// Seam v1.22 §2: agent session id -> what that session has loaded.
+    session_loaded: HashMap<String, Vec<LoadedEntry>>,
+    /// The installed skill's name, for a `get_assigned_skill` entry. A hook
+    /// so tests need not touch the process-wide installed-skill slot.
+    root_skill_name: Option<fn() -> Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -312,9 +351,15 @@ impl TurnRecorder {
         let seq = self.seqs.entry(session_id.to_string()).or_insert(0);
         *seq += 1;
         let turn_seq = *seq;
+        let harness_id = self
+            .harness_ids
+            .entry(session_id.to_string())
+            .or_insert_with(mint_session_id)
+            .clone();
         self.current = Some(InFlight {
             obs: TurnObservation {
-                session_id: session_id.to_string(),
+                session_id: harness_id,
+                agent_session_id: Some(session_id.to_string()),
                 turn_seq,
                 started_at: Some(chrono::Utc::now()),
                 ..TurnObservation::default()
@@ -346,7 +391,7 @@ impl TurnRecorder {
             return;
         };
         if let Some(sid) = str_at(msg, "/params/sessionId") {
-            if sid != cur.obs.session_id {
+            if Some(sid) != cur.obs.agent_session_id.as_deref() {
                 return;
             }
         }
@@ -470,8 +515,63 @@ impl TurnRecorder {
 
     /// End the turn and return what it produced. `None` outside a turn.
     pub fn take(&mut self) -> Option<TurnObservation> {
-        self.current.take().map(|cur| cur.obs)
+        let mut obs = self.current.take()?.obs;
+        let fetched_whole_skill = obs.tool_calls.iter().any(|c| {
+            c.name.as_deref() == Some("get_assigned_skill")
+                && c.status.as_deref() == Some("completed")
+        });
+        let root = if fetched_whole_skill {
+            (self.root_skill_name.unwrap_or(installed_root_name))()
+        } else {
+            None
+        };
+        let book = self
+            .session_loaded
+            .entry(obs.agent_session_id.clone().unwrap_or_default())
+            .or_default();
+        let turn_seq = obs.turn_seq;
+        let mut add = |name: &str, via: &'static str| {
+            if !book.iter().any(|e| e.name == name && e.via == via) {
+                book.push(LoadedEntry {
+                    name: name.to_string(),
+                    turn_seq,
+                    via,
+                });
+            }
+        };
+        for name in &obs.loaded {
+            add(name, "load_skill");
+        }
+        if let Some(root) = root {
+            add(&root, "get_assigned_skill");
+        }
+        obs.session_loaded = Some(book.clone());
+        Some(obs)
     }
+
+    /// Seam v1.22 §3 [v3]: an accepted steer took these events into the
+    /// current turn. A no-op outside a turn.
+    pub fn add_steered(&mut self, event_ids: &[String]) {
+        if let Some(cur) = self.current.as_mut() {
+            for id in event_ids {
+                if !cur.obs.steered_event_ids.contains(id) {
+                    cur.obs.steered_event_ids.push(id.clone());
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_root_skill_name(mut self, f: fn() -> Option<String>) -> Self {
+        self.root_skill_name = Some(f);
+        self
+    }
+}
+
+/// The installed skill's directory name, which is the name `load_skill` and
+/// the skill's root carry.
+fn installed_root_name() -> Option<String> {
+    crate::engram_skill::installed_skill().map(|s| s.directory)
 }
 
 /// The CLI verb a reply is sent with.
@@ -586,6 +686,112 @@ fn tool_result_text(update: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // ── seam v1.22 §1 + §2 ──────────────────────────────────────────────
+
+    #[test]
+    fn one_minted_id_per_agent_session_and_a_new_one_for_a_new_session() {
+        let mut r = TurnRecorder::default();
+        r.begin_turn("20261204_1");
+        let a = r.take().unwrap();
+        r.begin_turn("20261204_1");
+        let b = r.take().unwrap();
+        r.begin_turn("20261204_2");
+        let c = r.take().unwrap();
+        assert_eq!(a.session_id, b.session_id, "stable within a session");
+        assert_ne!(a.session_id, c.session_id, "new for a new session");
+        assert_eq!(a.agent_session_id.as_deref(), Some("20261204_1"));
+        assert_eq!(
+            uuid::Uuid::parse_str(&a.session_id)
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+        assert_eq!((a.turn_seq, b.turn_seq, c.turn_seq), (1, 2, 1));
+    }
+
+    #[test]
+    fn session_loaded_accumulates_first_loads_and_counts_get_assigned_skill() {
+        let mut r = TurnRecorder::default().with_root_skill_name(|| Some("buzz-coder".into()));
+        r.begin_turn("s");
+        let t1 = r.take().unwrap();
+        assert_eq!(t1.session_loaded, Some(Vec::new()), "[] before any load");
+
+        r.begin_turn("s");
+        r.observe(&update(
+            "s",
+            json!({"sessionUpdate":"tool_call","toolCallId":"l1","title":"Load skill",
+                   "rawInput":{"name":"buzz-coder"},
+                   "_meta":{"goose":{"toolCall":{"toolName":"load_skill"}}}}),
+        ));
+        r.observe(&update("s", status("l1", "completed")));
+        let t2 = r.take().unwrap();
+        assert_eq!(
+            t2.loaded,
+            vec!["buzz-coder".to_string()],
+            "fixture is a real load_skill"
+        );
+
+        r.begin_turn("s");
+        r.observe(&update(
+            "s",
+            json!({"sessionUpdate":"tool_call","toolCallId":"g1","title":"get_assigned_skill",
+                   "rawInput":{"project":"p"},
+                   "_meta":{"goose":{"toolCall":{"toolName":"get_assigned_skill","extensionName":"engram"}}}}),
+        ));
+        r.observe(&update("s", status("g1", "completed")));
+        let t3 = r.take().unwrap();
+
+        r.begin_turn("s");
+        let t4 = r.take().unwrap();
+
+        let rows = |o: &TurnObservation| -> Vec<(String, u64, &'static str)> {
+            o.session_loaded
+                .clone()
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, e.turn_seq, e.via))
+                .collect()
+        };
+        assert_eq!(rows(&t2), vec![("buzz-coder".to_string(), 2, "load_skill")]);
+        assert_eq!(
+            rows(&t3),
+            vec![
+                ("buzz-coder".to_string(), 2, "load_skill"),
+                ("buzz-coder".to_string(), 3, "get_assigned_skill"),
+            ]
+        );
+        assert_eq!(
+            rows(&t4),
+            rows(&t3),
+            "a later turn carries what the session holds"
+        );
+        assert!(t4.loaded.is_empty(), "loaded keeps its per-turn meaning");
+    }
+
+    #[test]
+    fn a_failed_get_assigned_skill_loads_nothing() {
+        let mut r = TurnRecorder::default().with_root_skill_name(|| Some("buzz-coder".into()));
+        r.begin_turn("s");
+        r.observe(&update(
+            "s",
+            json!({"sessionUpdate":"tool_call","toolCallId":"g1","title":"get_assigned_skill",
+                   "_meta":{"goose":{"toolCall":{"toolName":"get_assigned_skill","extensionName":"engram"}}}}),
+        ));
+        r.observe(&update("s", status("g1", "failed")));
+        assert_eq!(r.take().unwrap().session_loaded, Some(Vec::new()));
+    }
+
+    #[test]
+    fn an_accepted_steer_is_recorded_on_the_running_turn_only() {
+        let mut r = TurnRecorder::default();
+        r.add_steered(&["x".into()]);
+        r.begin_turn("s");
+        r.add_steered(&["a".into(), "b".into()]);
+        r.add_steered(&["a".into()]);
+        let t = r.take().unwrap();
+        assert_eq!(t.steered_event_ids, vec!["a".to_string(), "b".to_string()]);
+    }
 
     // ── seam v1.21 §1: raw.posted ─────────────────────────────────────
 

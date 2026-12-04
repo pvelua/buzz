@@ -4501,6 +4501,7 @@ fn try_native_steer(
     let request = pool::SteerRequest {
         prompt_blocks: vec![body],
         ack_tx,
+        event_ids: vec![event_id_hex.clone()],
     };
 
     match pool.send_steer(&scope, request) {
