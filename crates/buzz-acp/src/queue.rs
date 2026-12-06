@@ -2001,7 +2001,23 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
             return Vec::new();
         }
     };
-    let thread_tags = parse_thread_tags(&last_event.event);
+    // N6 (v1.6.2): when the SAME person follows up on their own task, the merged
+    // retry answers in the task's thread, not under the follow-up. The task is
+    // the first cancelled event — the one seam v1.22 §3.6 roots the record's
+    // episode at — so routing (the `<context>` thread and the `--reply-to`
+    // anchor) follows it. Before this, the record said "task I1" while the reply
+    // landed under the follow-up I2, out of the thread the task lives in (DEV,
+    // 2026-12-05).
+    //
+    // A follow-up from SOMEONE ELSE keeps upstream's rule (#1160, pinned by
+    // `test_steer_cross_thread_reply_targets_steering_message`): reply where the
+    // new mentioner is waiting. Igor's choice, 2026-12-06. Every batch without
+    // cancelled events routes from its last event, as before.
+    let routing_event = match batch.cancelled_events.first() {
+        Some(task) if task.event.pubkey == last_event.event.pubkey => task,
+        _ => last_event,
+    };
+    let thread_tags = parse_thread_tags(&routing_event.event);
     let is_dm = args
         .channel_info
         .map(|ci| ci.channel_type == "dm")
@@ -2035,17 +2051,17 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
     //   - top-level     → anchor to the triggering event (it becomes the root)
     // Agent↔agent turns get no forced anchor — deep nesting is intentional
     // there. DMs are always 1:1 with a human, so they always anchor.
-    let sender_pubkey = last_event.event.pubkey.to_hex();
+    let sender_pubkey = routing_event.event.pubkey.to_hex();
     let reply_anchor = if is_dm {
         thread_tags
             .root_event_id
             .is_some()
-            .then(|| last_event.event.id.to_hex())
+            .then(|| routing_event.event.id.to_hex())
     } else {
         resolve_reply_anchor(
             &sender_pubkey,
             &thread_tags,
-            &last_event.event.id.to_hex(),
+            &routing_event.event.id.to_hex(),
             args.profile_lookup,
         )
     };
@@ -2647,6 +2663,108 @@ mod tests {
             }],
             cancel_reason: reason,
         }
+    }
+
+    /// N6 fixture: an event signed by `keys`, optionally a direct reply to
+    /// `root` (NIP-10 `reply` marker; a lone `root` marker does not place an
+    /// event in a thread — see `ThreadMarkers::resolve`).
+    fn n6_event(keys: &Keys, content: &str, root: Option<&str>) -> Event {
+        let tags: Vec<nostr::Tag> = root
+            .map(|r| vec![nostr::Tag::parse(["e", r, "", "reply"]).unwrap()])
+            .unwrap_or_default();
+        EventBuilder::new(Kind::Custom(9), content)
+            .tags(tags)
+            .sign_with_keys(keys)
+            .unwrap()
+    }
+
+    fn n6_batch(task: Event, follow_up: Event, reason: CancelReason) -> FlushBatch {
+        let ch = Uuid::new_v4();
+        let be = |event| BatchEvent {
+            event,
+            prompt_tag: "@mention".into(),
+            received_at: Instant::now(),
+        };
+        FlushBatch {
+            channel_id: ch,
+            scope: conv(ch),
+            events: vec![be(follow_up)],
+            cancelled_events: vec![be(task)],
+            cancel_reason: Some(reason),
+        }
+    }
+
+    /// N6: the same person follows up on their own top-level task; the retry
+    /// anchors to the TASK, for both cancel reasons.
+    #[test]
+    fn test_merged_retry_same_sender_replies_to_the_task() {
+        let person = Keys::generate();
+        for reason in [CancelReason::Interrupt, CancelReason::Steer] {
+            let task = n6_event(&person, "the task", None);
+            let follow_up = n6_event(&person, "a follow-up", None);
+            let (task_id, follow_up_id) = (task.id.to_hex(), follow_up.id.to_hex());
+            let prompt = format_prompt(
+                &n6_batch(task, follow_up, reason),
+                &FormatPromptArgs::default(),
+            )
+            .join("\n\n");
+            assert!(
+                prompt.contains(&format!("--reply-to {task_id}")),
+                "{reason:?}: reply must anchor to the task; prompt was:\n{prompt}"
+            );
+            assert!(
+                !prompt.contains(&format!("--reply-to {follow_up_id}")),
+                "{reason:?}: reply must NOT anchor to the follow-up; prompt was:\n{prompt}"
+            );
+        }
+    }
+
+    /// N6, threaded: same person, task in thread A, follow-up in thread B. The
+    /// reply goes to A's root, `<context>` names A, and both messages remain.
+    #[test]
+    fn test_merged_retry_same_sender_keeps_the_tasks_thread() {
+        let person = Keys::generate();
+        let root_a = make_event("thread A root").id.to_hex();
+        let root_b = make_event("thread B root").id.to_hex();
+        let batch = n6_batch(
+            n6_event(&person, "the task in A", Some(&root_a)),
+            n6_event(&person, "follow-up in B", Some(&root_b)),
+            CancelReason::Interrupt,
+        );
+        let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
+        assert!(prompt.contains(&format!("--reply-to {root_a}")), "{prompt}");
+        assert!(
+            prompt.contains(&format!("Thread root: {root_a}")),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains(&format!("--reply-to {root_b}")),
+            "{prompt}"
+        );
+        assert!(prompt.contains("the task in A") && prompt.contains("follow-up in B"));
+    }
+
+    /// N6 boundary: a follow-up from SOMEONE ELSE keeps upstream's rule and
+    /// replies where that person is waiting (top-level here; the threaded
+    /// case is `test_steer_cross_thread_reply_targets_steering_message`).
+    #[test]
+    fn test_merged_retry_other_sender_replies_to_the_follow_up() {
+        let task = n6_event(&Keys::generate(), "the task", None);
+        let follow_up = n6_event(&Keys::generate(), "someone else's note", None);
+        let (task_id, follow_up_id) = (task.id.to_hex(), follow_up.id.to_hex());
+        let prompt = format_prompt(
+            &n6_batch(task, follow_up, CancelReason::Steer),
+            &FormatPromptArgs::default(),
+        )
+        .join("\n\n");
+        assert!(
+            prompt.contains(&format!("--reply-to {follow_up_id}")),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains(&format!("--reply-to {task_id}")),
+            "{prompt}"
+        );
     }
 
     #[test]
