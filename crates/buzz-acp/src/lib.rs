@@ -7,6 +7,7 @@ mod git_runtime_tests;
 mod acp;
 mod config;
 mod engram_fetch;
+mod engram_gateway;
 // B2 item 6: the writer is complete and tested, but nothing calls it until the
 // fetch and the session-birth wiring land, so its items are legitimately dead
 // code for now. Stated here rather than left as warnings.
@@ -2613,6 +2614,11 @@ async fn tokio_main() -> Result<()> {
     //
     // It is deliberately AFTER the setup-mode branch: a setup listener has no
     // agent to give a skill to.
+    // v1.7.0 (B3): decide ONCE, before anything below reads it, whether this
+    // agent's ENGRAM paths go through the MCP gateway. Off unless
+    // ENGRAM_VIA_GATEWAY is set; logs one line when on.
+    engram_gateway::install_from_env(&config.keys);
+
     tokio::spawn(async {
         engram_skill::run_startup_fetch().await;
     });

@@ -1258,7 +1258,8 @@ pub fn interpret_envelope(envelope: &serde_json::Value) -> Fetched {
 /// the fetch happens once per process start.
 pub struct EngramSkillClient {
     url: String,
-    pat: String,
+    /// The agent's PAT (v1.6.x) or NIP-98 to the gateway (v1.7.0). Never logged.
+    auth: crate::engram_gateway::EngramAuth,
     http: reqwest::Client,
 }
 
@@ -1268,7 +1269,7 @@ impl EngramSkillClient {
     /// credential, and a credential in a log line is a credential to rotate.
     pub fn new(
         url: impl Into<String>,
-        pat: impl Into<String>,
+        auth: crate::engram_gateway::EngramAuth,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -1277,16 +1278,19 @@ impl EngramSkillClient {
             .map_err(|e| format!("could not build HTTP client: {e}"))?;
         Ok(Self {
             url: url.into(),
-            pat: pat.into(),
+            auth,
             http,
         })
     }
 
     async fn post(&self, body: String, session: &mut Option<String>) -> Result<String, String> {
+        // Signed per request through the gateway: a NIP-98 event is single-use,
+        // and each of the three calls has its own body.
+        let authorization = self.auth.header("POST", &self.url, Some(body.as_bytes()))?;
         let mut req = self
             .http
             .post(&self.url)
-            .header("Authorization", format!("Bearer {}", self.pat))
+            .header("Authorization", authorization)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .body(body);
@@ -1391,8 +1395,9 @@ const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 #[derive(Debug, Clone)]
 pub struct SkillFetchConfig {
     pub url: String,
-    /// The agent's own ENGRAM token. Never logged, never put on a command line.
-    pat: String,
+    /// The agent's own ENGRAM token, or (v1.7.0) NIP-98 to the gateway, which
+    /// holds it. Never logged, never put on a command line.
+    pub(crate) auth: crate::engram_gateway::EngramAuth,
     /// Explicit, never ambient — see `fetch`.
     pub project: String,
     /// The directory Goose scans. `<skills_root>/<skill name>` is replaced; the
@@ -1412,13 +1417,30 @@ impl SkillFetchConfig {
     /// is reported loudly and the agent still starts: an operator's typo must
     /// not take an agent down, and must not pass unnoticed either.
     pub fn from_env() -> Result<Option<Self>, String> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup_with(
+            |name| std::env::var(name).ok(),
+            crate::engram_gateway::installed(),
+        )
     }
 
     /// `from_env` over an injected lookup, so every branch is testable without
     /// mutating the process environment — which is global, and which parallel
     /// test threads would race on.
     pub fn from_lookup<F>(get: F) -> Result<Option<Self>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_lookup_with(get, Ok(None))
+    }
+
+    /// As [`Self::from_lookup`], with the gateway decision (v1.7.0) injected.
+    /// With the gateway on, neither `ENGRAM_MCP_URL` nor `ENGRAM_PAT` is read:
+    /// the container is meant to hold no PAT. A misconfigured gateway is an
+    /// error, never a fallback to a PAT.
+    pub fn from_lookup_with<F>(
+        get: F,
+        gateway: Result<Option<crate::engram_gateway::GatewayConfig>, String>,
+    ) -> Result<Option<Self>, String>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -1441,10 +1463,21 @@ impl SkillFetchConfig {
         if !flag("ENGRAM_SKILL_FETCH") {
             return Ok(None);
         }
-        let url = text("ENGRAM_MCP_URL")
-            .ok_or("ENGRAM_SKILL_FETCH is on but ENGRAM_MCP_URL is unset or empty")?;
-        let pat = text("ENGRAM_PAT")
-            .ok_or("ENGRAM_SKILL_FETCH is on but ENGRAM_PAT is unset or empty")?;
+        let (url, auth) = match gateway.map_err(|why| {
+            format!("ENGRAM_SKILL_FETCH is on but the gateway is misconfigured: {why}")
+        })? {
+            Some(g) => (
+                g.mcp_url(crate::engram_gateway::ENGRAM_SLUG),
+                crate::engram_gateway::EngramAuth::Gateway(g),
+            ),
+            None => {
+                let url = text("ENGRAM_MCP_URL")
+                    .ok_or("ENGRAM_SKILL_FETCH is on but ENGRAM_MCP_URL is unset or empty")?;
+                let pat = text("ENGRAM_PAT")
+                    .ok_or("ENGRAM_SKILL_FETCH is on but ENGRAM_PAT is unset or empty")?;
+                (url, crate::engram_gateway::EngramAuth::Pat(pat))
+            }
+        };
         let project = text("ENGRAM_PROJECT").ok_or(
             "ENGRAM_SKILL_FETCH is on but ENGRAM_PROJECT is unset or empty; an ambient call \
              returns [project_not_found] as soon as the agent can read more than one project",
@@ -1459,7 +1492,7 @@ impl SkillFetchConfig {
         };
         Ok(Some(SkillFetchConfig {
             url,
-            pat,
+            auth,
             project,
             skills_root,
             require_assigned_skill: flag("ENGRAM_REQUIRE_ASSIGNED_SKILL"),
@@ -1467,7 +1500,7 @@ impl SkillFetchConfig {
     }
 
     pub fn client(&self, timeout: Duration) -> Result<EngramSkillClient, String> {
-        EngramSkillClient::new(self.url.clone(), self.pat.clone(), timeout)
+        EngramSkillClient::new(self.url.clone(), self.auth.clone(), timeout)
     }
 }
 
@@ -3987,7 +4020,7 @@ mod fetch_tests {
     fn the_client_builds_and_holds_its_configuration() {
         let c = EngramSkillClient::new(
             "https://engram-dev.example/mcp/",
-            "engram_pat_example",
+            crate::engram_gateway::EngramAuth::Pat("engram_pat_example".into()),
             Duration::from_secs(10),
         )
         .expect("a well-formed client must build");
@@ -4125,7 +4158,7 @@ mod policy_tests {
     fn test_cfg(root: &Path, require: bool) -> SkillFetchConfig {
         SkillFetchConfig {
             url: "https://engram-dev.example/mcp/".to_string(),
-            pat: "engram_pat_example".to_string(),
+            auth: crate::engram_gateway::EngramAuth::Pat("engram_pat_example".to_string()),
             project: "project:test".to_string(),
             skills_root: root.to_path_buf(),
             require_assigned_skill: require,
@@ -5780,7 +5813,7 @@ mod skill_ref_tests {
     fn test_cfg(root: &Path) -> SkillFetchConfig {
         SkillFetchConfig {
             url: "http://unused".into(),
-            pat: "unused".into(),
+            auth: crate::engram_gateway::EngramAuth::Pat("unused".into()),
             project: "project:test".into(),
             skills_root: root.to_path_buf(),
             require_assigned_skill: false,

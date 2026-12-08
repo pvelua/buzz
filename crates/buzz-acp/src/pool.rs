@@ -161,6 +161,45 @@ pub struct SessionState {
     /// ([`crate::engram_skill::skill_generation`]). A session whose generation
     /// is older than the current one is replaced before its next turn (D4).
     pub skill_generations: HashMap<SessionScope, u64>,
+    /// v1.7.0 (B1): when the gateway session token handed to each session's
+    /// Goose expires (unix seconds). Goose cannot change a header mid-session,
+    /// so a session whose token cannot cover a whole turn is replaced before
+    /// its next one, exactly like D4.
+    pub token_expiries: HashMap<SessionScope, i64>,
+}
+
+/// Drop `scope`'s live session but keep the pool's ownership fence, so the
+/// fresh session this worker is about to create is not discarded as stale.
+fn drop_session_keeping_owner(state: &mut SessionState, scope: &SessionScope) -> bool {
+    let owner = state.scope_owner_generations.get(scope).copied();
+    let dropped = state.invalidate_scope(scope);
+    if let Some(generation) = owner {
+        state
+            .scope_owner_generations
+            .insert(scope.clone(), generation);
+    }
+    dropped
+}
+
+/// v1.7.0 (B1): drop `scope`'s session when its gateway token cannot cover a
+/// turn of `max_turn` (plan §6.2). Same check, same place, same invalidation
+/// as D4; the fresh session mints a fresh token. A session with no recorded
+/// expiry was not created through the gateway and is never touched.
+pub(crate) fn replace_if_token_expiring(
+    state: &mut SessionState,
+    scope: &SessionScope,
+    now: i64,
+    max_turn: Duration,
+) -> bool {
+    if !state.sessions.contains_key(scope) {
+        return false;
+    }
+    match state.token_expiries.get(scope).copied() {
+        Some(expires_at) if crate::engram_gateway::token_too_short(expires_at, now, max_turn) => {
+            drop_session_keeping_owner(state, scope)
+        }
+        _ => false,
+    }
 }
 
 /// D4: drop `scope`'s session when it was created under another installed
@@ -183,14 +222,7 @@ pub(crate) fn replace_if_skill_changed(
     // the turn that is starting. `invalidate_scope` clears it, and without it
     // `return_agent` would discard the fresh session as stale after its first
     // turn (measured on DEV 2026-12-04: one extra session per swap).
-    let owner = state.scope_owner_generations.get(scope).copied();
-    let dropped = state.invalidate_scope(scope);
-    if let Some(generation) = owner {
-        state
-            .scope_owner_generations
-            .insert(scope.clone(), generation);
-    }
-    dropped
+    drop_session_keeping_owner(state, scope)
 }
 
 impl SessionState {
@@ -221,6 +253,7 @@ impl SessionState {
         self.deliveries.remove(scope);
         self.scope_owner_generations.remove(scope);
         self.skill_generations.remove(scope);
+        self.token_expiries.remove(scope);
         self.sessions.remove(scope).is_some()
     }
 
@@ -254,6 +287,7 @@ impl SessionState {
     pub fn invalidate_all(&mut self) {
         self.sessions.clear();
         self.skill_generations.clear();
+        self.token_expiries.clear();
         self.turn_counts.clear();
         self.heartbeat_session = None;
         self.heartbeat_turn_count = 0;
@@ -1603,11 +1637,48 @@ async fn create_session_and_apply_model(
         ctx.session_title.as_deref(),
     );
 
+    // v1.7.0 (B1): `engram` through the MCP gateway. A fresh token per session,
+    // minted with the agent's own key; Goose sends it as a static header.
+    // Failing to mint FAILS the session rather than starting Goose without its
+    // ENGRAM tools: an agent that silently lost them would answer anyway.
+    let (http_servers, token_expires_at) = match crate::engram_gateway::installed() {
+        Ok(None) => (Vec::new(), None),
+        Ok(Some(gateway)) => {
+            let sid = crate::engram_gateway::session_sid(
+                ctx.session_title.as_deref().unwrap_or(&agent.agent_name),
+                channel.scope.map(SessionScope::channel_id),
+            );
+            let token = gateway.mint(&sid).await.map_err(|e| {
+                AcpError::Protocol(format!("engram via gateway: no session token: {e}"))
+            })?;
+            tracing::info!(
+                target: "pool::session",
+                sid = %sid,
+                expires_at = token.expires_at,
+                "engram via gateway: session token minted"
+            );
+            (
+                vec![crate::acp::HttpMcpServer::bearer(
+                    crate::engram_gateway::ENGRAM_SLUG,
+                    gateway.mcp_url(crate::engram_gateway::ENGRAM_SLUG),
+                    &token.token,
+                )],
+                Some(token.expires_at),
+            )
+        }
+        Err(why) => {
+            return Err(AcpError::Protocol(format!(
+                "engram via gateway is on but misconfigured: {why}"
+            )))
+        }
+    };
+
     let resp = agent
         .acp
-        .session_new_full(
+        .session_new_with_http(
             &ctx.cwd,
             mcp_servers,
+            &http_servers,
             session_new_system_prompt(
                 is_goose,
                 agent.protocol_version,
@@ -1617,6 +1688,10 @@ async fn create_session_and_apply_model(
             session_title.as_deref(),
         )
         .await?;
+
+    if let (Some(expires_at), Some(scope)) = (token_expires_at, channel.scope) {
+        agent.state.token_expiries.insert(scope.clone(), expires_at);
+    }
 
     if is_goose && agent.goose_system_prompt_supported != Some(false) {
         if let Some(prompt) = combined_system_prompt.as_deref() {
@@ -2560,6 +2635,20 @@ pub async fn run_prompt_task(
                 channel_id = %scope.channel_id(),
                 scope = %scope.telemetry_label(),
                 "the installed skill changed since this session began; starting a fresh session"
+            );
+        }
+        // v1.7.0 (B1): the same check for the gateway token, so no turn can
+        // outlive the token its Goose session was given.
+        if replace_if_token_expiring(
+            &mut agent.state,
+            scope,
+            chrono::Utc::now().timestamp(),
+            ctx.max_turn_duration,
+        ) {
+            tracing::info!(
+                channel_id = %scope.channel_id(),
+                scope = %scope.telemetry_label(),
+                "the gateway token for this session cannot cover a whole turn; starting a fresh session"
             );
         }
     }
@@ -5906,6 +5995,52 @@ mod tests {
             !replace_if_skill_changed(&mut st, &conv(ch), 4),
             "no session: nothing to do"
         );
+    }
+
+    #[test]
+    fn a_session_whose_gateway_token_cannot_cover_a_turn_is_replaced() {
+        let ch = Uuid::new_v4();
+        let turn = Duration::from_secs(7200);
+        let mut st = SessionState::default();
+        st.sessions.insert(conv(ch), "s1".into());
+        st.set_scope_owner_generation(conv(ch), 5);
+        st.token_expiries.insert(conv(ch), 1_000_000 + 86_400);
+        assert!(
+            !replace_if_token_expiring(&mut st, &conv(ch), 1_000_000, turn),
+            "fresh token: kept"
+        );
+        assert!(
+            !replace_if_token_expiring(&mut st, &conv(ch), 1_000_000 + 86_400 - 7201, turn),
+            "still covers a whole turn"
+        );
+        assert!(
+            replace_if_token_expiring(&mut st, &conv(ch), 1_000_000 + 86_400 - 7200, turn),
+            "at 24 h minus max_turn: replaced"
+        );
+        assert!(!st.sessions.contains_key(&conv(ch)));
+        assert!(
+            !st.token_expiries.contains_key(&conv(ch)),
+            "cleared with the session"
+        );
+        assert_eq!(
+            st.scope_owner_generations.get(&conv(ch)),
+            Some(&5),
+            "owner fence kept"
+        );
+    }
+
+    #[test]
+    fn a_session_not_created_through_the_gateway_is_never_replaced_for_a_token() {
+        let ch = Uuid::new_v4();
+        let mut st = SessionState::default();
+        st.sessions.insert(conv(ch), "s1".into());
+        assert!(!replace_if_token_expiring(
+            &mut st,
+            &conv(ch),
+            i64::MAX / 2,
+            Duration::from_secs(7200)
+        ));
+        assert!(st.sessions.contains_key(&conv(ch)));
     }
 
     #[test]

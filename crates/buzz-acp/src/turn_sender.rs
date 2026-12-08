@@ -61,7 +61,8 @@ const QUEUE_DEPTH: usize = 64;
 #[derive(Clone)]
 pub(crate) struct ObservationConfig {
     pub endpoint: String,
-    pat: String,
+    /// The agent's PAT, or (v1.7.0) NIP-98 to the gateway. Never logged.
+    pub(crate) auth: crate::engram_gateway::EngramAuth,
     pub project: String,
     /// `ENGRAM_TRIGGER_TEXT`: also send the trigger message's text as
     /// `raw.trigger_text`. Default OFF, and separate from `ENGRAM_OBSERVE`,
@@ -77,7 +78,7 @@ impl std::fmt::Debug for ObservationConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ObservationConfig")
             .field("endpoint", &self.endpoint)
-            .field("pat", &"<redacted>")
+            .field("auth", &self.auth)
             .field("project", &self.project)
             .field("trigger_text", &self.trigger_text)
             .finish()
@@ -89,10 +90,28 @@ impl ObservationConfig {
     /// nothing. `Err`: the switch is on and the configuration is incomplete;
     /// the caller reports it loudly and the agent still starts.
     pub fn from_env() -> Result<Option<Self>, String> {
-        Self::from_lookup(|name| std::env::var(name).ok())
+        Self::from_lookup_with(
+            |name| std::env::var(name).ok(),
+            crate::engram_gateway::installed(),
+        )
     }
 
+    #[cfg(test)]
     pub fn from_lookup<F>(get: F) -> Result<Option<Self>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::from_lookup_with(get, Ok(None))
+    }
+
+    /// As [`Self::from_lookup`], with the gateway decision (v1.7.0) injected.
+    /// With the gateway on, the record goes to `<gateway>/rest/engram/api/agent-turns`
+    /// signed with NIP-98, and no ENGRAM URL or PAT is read. A misconfigured
+    /// gateway is an error, never a fallback to a PAT.
+    pub fn from_lookup_with<F>(
+        get: F,
+        gateway: Result<Option<crate::engram_gateway::GatewayConfig>, String>,
+    ) -> Result<Option<Self>, String>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -111,15 +130,26 @@ impl ObservationConfig {
         if !on {
             return Ok(None);
         }
-        let base = match text("ENGRAM_API_URL") {
-            Some(base) => base,
-            None => text("ENGRAM_MCP_URL").ok_or(
-                "ENGRAM_OBSERVE is on but neither ENGRAM_API_URL nor ENGRAM_MCP_URL is set",
-            )?,
+        let (endpoint, auth) = match gateway.map_err(|why| {
+            format!("ENGRAM_OBSERVE is on but the gateway is misconfigured: {why}")
+        })? {
+            Some(g) => (
+                g.rest_url(crate::engram_gateway::ENGRAM_SLUG, "/api/agent-turns"),
+                crate::engram_gateway::EngramAuth::Gateway(g),
+            ),
+            None => {
+                let base = match text("ENGRAM_API_URL") {
+                    Some(base) => base,
+                    None => text("ENGRAM_MCP_URL").ok_or(
+                        "ENGRAM_OBSERVE is on but neither ENGRAM_API_URL nor ENGRAM_MCP_URL is set",
+                    )?,
+                };
+                let endpoint = endpoint_from(&base, text("ENGRAM_API_URL").is_some())?;
+                let pat = text("ENGRAM_PAT")
+                    .ok_or("ENGRAM_OBSERVE is on but ENGRAM_PAT is unset or empty")?;
+                (endpoint, crate::engram_gateway::EngramAuth::Pat(pat))
+            }
         };
-        let endpoint = endpoint_from(&base, text("ENGRAM_API_URL").is_some())?;
-        let pat =
-            text("ENGRAM_PAT").ok_or("ENGRAM_OBSERVE is on but ENGRAM_PAT is unset or empty")?;
         let project = text("ENGRAM_PROJECT").ok_or(
             "ENGRAM_OBSERVE is on but ENGRAM_PROJECT is unset or empty: no project, no record",
         )?;
@@ -132,7 +162,7 @@ impl ObservationConfig {
         );
         Ok(Some(Self {
             endpoint,
-            pat,
+            auth,
             project,
             trigger_text,
         }))
@@ -293,6 +323,7 @@ impl Observation {
         };
         let project = config.project.clone();
         let endpoint = config.endpoint.clone();
+        let auth = config.auth.clone();
         let trigger_text = config.trigger_text;
         let sender = match TurnSender::spawn(config) {
             Ok(sender) => sender,
@@ -306,13 +337,15 @@ impl Observation {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         tracing::info!(
-            "turn observation: enabled, endpoint={endpoint} project={project} build={} trigger_text={}",
+            "turn observation: enabled, endpoint={endpoint} project={project} build={} trigger_text={} via_gateway={}",
             build.as_deref().unwrap_or("unknown"),
-            if trigger_text { "on" } else { "off" }
+            if trigger_text { "on" } else { "off" },
+            auth.is_gateway()
         );
         let superseded_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(watch_capabilities(
             version_url(&endpoint),
+            auth,
             superseded_ok.clone(),
         ));
         Some(Self {
@@ -357,7 +390,11 @@ pub(crate) fn lists_capability(body: &serde_json::Value, cap: &str) -> bool {
 /// Read ENGRAM's `seam_accepts` now and every hour. Any failure leaves the
 /// flag off: sending a value ENGRAM refuses would lose the record, while the
 /// fallback only loses a distinction.
-async fn watch_capabilities(url: String, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+async fn watch_capabilities(
+    url: String,
+    auth: crate::engram_gateway::EngramAuth,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let http = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -370,7 +407,14 @@ async fn watch_capabilities(url: String, flag: std::sync::Arc<std::sync::atomic:
     };
     let mut first = true;
     loop {
-        let (on, why) = match http.get(&url).send().await {
+        // Open on ENGRAM; signed through the gateway, which accepts nothing unsigned.
+        let mut req = http.get(&url);
+        match auth.version_header(&url) {
+            Ok(Some(h)) => req = req.header(reqwest::header::AUTHORIZATION, h),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("turn observation: cannot sign the capability check: {e}"),
+        }
+        let (on, why) = match req.send().await {
             Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
                 Ok(b) => (lists_capability(&b, CAP_OUTCOME_SUPERSEDED), String::new()),
                 Err(e) => (false, format!("unreadable body: {e}")),
@@ -427,9 +471,21 @@ async fn run(
         let turn = describe(&record);
         let mut attempt = 0usize;
         loop {
+            // Re-signed per attempt through the gateway: NIP-98 is single-use.
+            let authorization =
+                match config
+                    .auth
+                    .header("POST", &config.endpoint, Some(record.as_bytes()))
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::error!(turn = %turn, "turn record: cannot sign ({e}); dropped");
+                        break;
+                    }
+                };
             let result = http
                 .post(&config.endpoint)
-                .bearer_auth(&config.pat)
+                .header(reqwest::header::AUTHORIZATION, authorization)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 // The same bytes on every attempt: `TurnRecordBytes` is only
                 // ever made by `serialize_record`, once per turn.
@@ -758,7 +814,7 @@ mod tests {
     fn config(url: &str) -> ObservationConfig {
         ObservationConfig {
             endpoint: format!("{url}/api/agent-turns"),
-            pat: "engram_pat_test".into(),
+            auth: crate::engram_gateway::EngramAuth::Pat("engram_pat_test".into()),
             project: "project:x".into(),
             trigger_text: false,
         }

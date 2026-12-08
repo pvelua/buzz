@@ -37,6 +37,60 @@ pub struct McpServer {
     pub env: Vec<EnvVar>,
 }
 
+/// An HTTP MCP server for `session/new` — the ACP `McpServerHttp` variant
+/// (`{"type":"http","name","url","headers"}`). Goose advertises
+/// `mcpCapabilities.http` and, from v1.61.0, keeps these headers out of its
+/// stored session (Buzz v1.7.0 plan §4a). Used for `engram` through the MCP
+/// gateway (B1), so the header carries a short-lived session token, never a PAT.
+#[derive(Clone, serde::Serialize)]
+pub struct HttpMcpServer {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    pub name: String,
+    pub url: String,
+    pub headers: Vec<HttpHeader>,
+}
+
+impl HttpMcpServer {
+    /// An HTTP server authenticated with `Authorization: Bearer <token>`.
+    pub fn bearer(name: impl Into<String>, url: impl Into<String>, token: &str) -> Self {
+        Self {
+            kind: "http",
+            name: name.into(),
+            url: url.into(),
+            headers: vec![HttpHeader {
+                name: "Authorization".into(),
+                value: format!("Bearer {token}"),
+            }],
+        }
+    }
+}
+
+impl std::fmt::Debug for HttpMcpServer {
+    // Header values are credentials: never in a log line.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpMcpServer")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|h| h.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// One HTTP header for an [`HttpMcpServer`].
+#[derive(Clone, serde::Serialize)]
+pub struct HttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
 /// A single environment variable for an MCP server.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EnvVar {
@@ -746,9 +800,30 @@ impl AcpClient {
         system_prompt: Option<SystemPromptTransport<'_>>,
         session_title: Option<&str>,
     ) -> Result<SessionNewResponse, AcpError> {
+        self.session_new_with_http(cwd, mcp_servers, &[], system_prompt, session_title)
+            .await
+    }
+
+    /// [`Self::session_new_full`] plus HTTP MCP servers (Buzz v1.7.0, B1). The
+    /// stdio servers keep their exact v1.6 shape (no `type` field); each HTTP
+    /// server is appended after them with `"type": "http"`.
+    pub async fn session_new_with_http(
+        &mut self,
+        cwd: &str,
+        mcp_servers: Vec<McpServer>,
+        http_servers: &[HttpMcpServer],
+        system_prompt: Option<SystemPromptTransport<'_>>,
+        session_title: Option<&str>,
+    ) -> Result<SessionNewResponse, AcpError> {
+        let mut servers = serde_json::to_value(&mcp_servers)?;
+        if let Some(list) = servers.as_array_mut() {
+            for server in http_servers {
+                list.push(serde_json::to_value(server)?);
+            }
+        }
         let mut params = serde_json::json!({
             "cwd": cwd,
-            "mcpServers": mcp_servers,
+            "mcpServers": servers,
         });
         match system_prompt {
             Some(SystemPromptTransport::Field(sp)) => {
@@ -3757,6 +3832,54 @@ mod tests {
             Some("Fizz · #buzz-dev"),
             "title should ride in _meta.sessionTitle, out of band from the prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn session_new_with_http_appends_typed_http_servers_after_stdio() {
+        let script = r#"
+            read -t 2 _init
+            echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -t 2 REQ
+            echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_test","_receivedRequest":'"$REQ"'}}'
+            sleep 1
+        "#;
+        let mut client = spawn_script(script).await;
+        client
+            .initialize()
+            .await
+            .expect("initialize should succeed");
+        let stdio = McpServer {
+            name: "buzz".into(),
+            command: "/usr/local/bin/buzz-mcp".into(),
+            args: vec![],
+            env: vec![],
+        };
+        let http = HttpMcpServer::bearer("engram", "http://127.0.0.1:8840/mcp/engram/", "gw1.t.m");
+        let resp = client
+            .session_new_with_http("/tmp", vec![stdio], &[http], None, None)
+            .await
+            .expect("session_new_with_http should succeed");
+        let servers = &resp.raw["_receivedRequest"]["params"]["mcpServers"];
+        // stdio keeps its v1.6 shape exactly: no `type` field
+        assert_eq!(servers[0]["name"], "buzz");
+        assert!(servers[0].get("type").is_none());
+        assert_eq!(
+            servers[1],
+            serde_json::json!({
+                "type": "http",
+                "name": "engram",
+                "url": "http://127.0.0.1:8840/mcp/engram/",
+                "headers": [{"name": "Authorization", "value": "Bearer gw1.t.m"}]
+            })
+        );
+        assert_eq!(servers.as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn http_mcp_server_debug_hides_header_values() {
+        let http = HttpMcpServer::bearer("engram", "http://g/mcp/engram/", "gw1.secret.mac");
+        let shown = format!("{http:?}");
+        assert!(shown.contains("Authorization") && !shown.contains("secret"));
     }
 
     #[tokio::test]
