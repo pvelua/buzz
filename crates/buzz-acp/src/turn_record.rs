@@ -41,6 +41,15 @@ pub(crate) struct ToolCall {
     /// The last terminal status if one arrived, else the last status seen.
     pub status: Option<String>,
     terminal: bool,
+    /// Seam v1.22 erratum (2026-12-10, `turn_tool_exit`): the command's exit
+    /// status from Goose's `rawOutput.exit_code` (its `ShellOutput`). `None`
+    /// when no result object arrived or it carried no code (a kill, a
+    /// timeout, a call that failed before a process ran).
+    pub exit_code: Option<i64>,
+    /// UTF-8 byte length of `rawOutput.stderr` as Goose returned it (after its
+    /// own truncation). A COUNT, never the text. `None` when no result object
+    /// arrived. Only `> 0` vs `0` is meant to be read.
+    pub stderr_bytes: Option<u64>,
 }
 
 /// One `(extension, name)` row of the record's `tools` aggregate.
@@ -105,6 +114,10 @@ pub(crate) struct TurnObservation {
     /// Seam v1.22 §3 [v3]: events an accepted steer took into this turn, in
     /// arrival order.
     pub steered_event_ids: Vec<String>,
+    /// Seam v1.22 erratum (2026-12-10): emit `exit_code` / `stderr_bytes` on
+    /// shell `tool_calls` entries. Set by the pool from ENGRAM's
+    /// `seam_accepts` (`turn_tool_exit`); false means today's record exactly.
+    pub send_tool_exit: bool,
 }
 
 /// One `session_loaded` entry (seam v1.22 §2).
@@ -436,6 +449,8 @@ impl TurnRecorder {
                             name: None,
                             status: None,
                             terminal: false,
+                            exit_code: None,
+                            stderr_bytes: None,
                         });
                         let i = cur.obs.tool_calls.len() - 1;
                         cur.index.insert(id.to_string(), i);
@@ -476,6 +491,20 @@ impl TurnRecorder {
                             }
                         }
                     }
+                }
+
+                // Seam v1.22 erratum (`turn_tool_exit`): Goose's ACP server
+                // copies a tool result's `structured_content` into `rawOutput`
+                // (acp/server/tool_calls/conversion.rs), and for the developer
+                // shell that is `ShellOutput {stdout, stderr, exit_code, ...}`.
+                // Captured for every call; the record emits it for the shell
+                // only, and only while ENGRAM lists the capability.
+                if let Some(raw) = update.get("rawOutput").filter(|v| v.is_object()) {
+                    call.exit_code = raw.get("exit_code").and_then(|v| v.as_i64());
+                    call.stderr_bytes = raw
+                        .get("stderr")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.len() as u64);
                 }
 
                 // `loaded`: what `load_skill` was asked to load, verbatim.

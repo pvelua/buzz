@@ -201,7 +201,17 @@ pub(crate) fn build_record(
     let tool_calls: Vec<Value> = obs
         .tool_calls
         .iter()
-        .map(|c| json!({"extension": c.extension, "name": c.name, "status": c.status}))
+        .map(|c| {
+            let mut entry = json!({"extension": c.extension, "name": c.name, "status": c.status});
+            // Seam v1.22 erratum (`turn_tool_exit`): the developer shell only,
+            // never another tool, and only while ENGRAM accepts the fields, so
+            // a record for an older ENGRAM is byte-identical to before.
+            if obs.send_tool_exit && is_developer_shell(c) {
+                entry["exit_code"] = json!(c.exit_code);
+                entry["stderr_bytes"] = json!(c.stderr_bytes);
+            }
+            entry
+        })
         .collect();
 
     let model = obs
@@ -370,6 +380,11 @@ pub(crate) fn record_for_turn(
         merged_event_ids: facts.merged_event_ids.clone(),
     };
     serialize_record(&build_record(&ctx, obs, usage))
+}
+
+/// The developer extension's `shell` tool, as Goose names it over ACP.
+fn is_developer_shell(c: &crate::turn_record::ToolCall) -> bool {
+    c.extension.as_deref() == Some("developer") && c.name.as_deref() == Some("shell")
 }
 
 #[cfg(test)]
@@ -969,5 +984,94 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_slice(serialize_record(&v).as_bytes()).unwrap();
         assert_eq!(parsed, v);
+    }
+
+    // ── Seam v1.22 erratum (2026-12-10): `turn_tool_exit` ───────────────
+
+    /// One turn with three shell calls and one non-shell call, each ending
+    /// the way Goose v1.61.1 ends it: `rawOutput` = its `ShellOutput`.
+    fn shell_turn() -> TurnObservation {
+        let mut r = TurnRecorder::default();
+        r.begin_turn("20261210_1");
+        let up = |u: serde_json::Value| json!({"method":"session/update","params":{"sessionId":"20261210_1","update":u}});
+        let shell = |id: &str| {
+            json!({"sessionUpdate":"tool_call","toolCallId":id,
+            "_meta":{"goose":{"toolCall":{"toolName":"shell","extensionName":"developer"}}}})
+        };
+        // s1: succeeded while complaining -- P#2's shape (a failed backtick
+        // substitution in an unquoted heredoc; `cat` still exits 0).
+        r.observe(&up(shell("s1")));
+        r.observe(&up(json!({"sessionUpdate":"tool_call_update","toolCallId":"s1","status":"completed",
+            "rawOutput":{"stdout":"","stderr":"sh: 1: foo: not found\n","exit_code":0,"timed_out":false}})));
+        // s2: a non-zero exit, which Goose already reports as `failed`.
+        r.observe(&up(shell("s2")));
+        r.observe(&up(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"s2","status":"failed",
+            "rawOutput":{"stdout":"","stderr":"","exit_code":2,"timed_out":false}}),
+        ));
+        // s3: timed out -- no exit code; and a result-less shell call cannot
+        // be told apart from it by exit_code alone, so stderr_bytes says which.
+        r.observe(&up(shell("s3")));
+        r.observe(&up(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"s3","status":"failed",
+            "rawOutput":{"stdout":"","stderr":"ü","exit_code":null,"timed_out":true}}),
+        ));
+        r.observe(&up(shell("s4")));
+        r.observe(&up(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"s4","status":"failed"}),
+        ));
+        // n1: not the shell, even though its result object has an exit_code.
+        r.observe(&up(json!({"sessionUpdate":"tool_call","toolCallId":"n1",
+            "_meta":{"goose":{"toolCall":{"toolName":"recall","extensionName":"engram"}}}})));
+        r.observe(&up(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"n1","status":"completed",
+            "rawOutput":{"exit_code":0,"stderr":"x"}}),
+        ));
+        r.record_stop_reason("end_turn");
+        r.take().unwrap()
+    }
+
+    #[test]
+    fn tool_exit_fields_on_shell_entries_only_when_accepted() {
+        let mut obs = shell_turn();
+        obs.send_tool_exit = true;
+        let v = build_record(&ctx(), &obs, None);
+        assert_eq!(
+            v["tool_calls"],
+            json!([
+                {"extension":"developer","name":"shell","status":"completed","exit_code":0,"stderr_bytes":22},
+                {"extension":"developer","name":"shell","status":"failed","exit_code":2,"stderr_bytes":0},
+                {"extension":"developer","name":"shell","status":"failed","exit_code":null,"stderr_bytes":2},
+                {"extension":"developer","name":"shell","status":"failed","exit_code":null,"stderr_bytes":null},
+                {"extension":"engram","name":"recall","status":"completed"}
+            ]),
+            "shell entries carry both fields (null when Goose reported none); stderr_bytes counts \
+             UTF-8 bytes, not chars (ü is 2); any other tool carries neither"
+        );
+    }
+
+    #[test]
+    fn tool_exit_fields_absent_until_accepted_so_the_record_is_unchanged() {
+        let obs = shell_turn();
+        assert!(!obs.send_tool_exit, "default is off");
+        let v = build_record(&ctx(), &obs, None);
+        for e in v["tool_calls"].as_array().unwrap() {
+            assert!(
+                e.get("exit_code").is_none() && e.get("stderr_bytes").is_none(),
+                "{e}"
+            );
+            assert_eq!(
+                e.as_object().unwrap().len(),
+                3,
+                "exactly today's three keys: {e}"
+            );
+        }
+        // and the existing golden shape is byte-for-byte what it was
+        let v = build_record(&ctx(), &observed(), None);
+        assert_eq!(
+            v["tool_calls"],
+            json!([{"extension":null,"name":"load_skill","status":"completed"},
+                   {"extension":"developer","name":"shell","status":"failed"}])
+        );
     }
 }

@@ -5578,6 +5578,8 @@ async fn finish_turn(
         let mapped =
             crate::turn_payload::turn_outcome(obs.stop_reason.as_deref(), failed, degraded);
         let outcome = outcome_for(cause, mapped, observation.accepts_superseded());
+        let mut obs = obs;
+        obs.send_tool_exit = observation.accepts_tool_exit();
         log_self_assessment(&obs);
         // `raw.posted` (seam v1.21 §1) needs the sent events FETCHED BACK from
         // the relay, so the record is finished in its own task: a slow relay
@@ -5590,7 +5592,6 @@ async fn finish_turn(
         let usage = usage.clone();
         let agent_version = agent_version.map(str::to_string);
         let rest = ctx.rest_client.clone();
-        let mut obs = obs;
         tokio::spawn(async move {
             obs.posted = Some(crate::turn_record::fetch_posted(&rest, &obs.sends).await);
             let harness = crate::turn_payload::HarnessFacts {
@@ -8835,6 +8836,7 @@ done"#;
             build: Some("1.4.0".into()),
             trigger_text: false,
             superseded_ok: Default::default(),
+            tool_exit_ok: Default::default(),
         };
         let (trigger, channel_id) = run_one(Some(observation)).await;
         for _ in 0..200 {
