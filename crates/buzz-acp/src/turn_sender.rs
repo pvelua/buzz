@@ -393,6 +393,29 @@ pub(crate) const CAP_TOOL_EXIT: &str = "turn_tool_exit";
 /// picked up within the hour; until then the safe mapping is used.
 const CAPABILITY_REFRESH: Duration = Duration::from_secs(3600);
 
+/// After a FAILED check, retry on this ladder (the last step repeats) rather
+/// than waiting the full hour. A release recreates the gateway together with
+/// the agents, so the first check routinely lands before the gateway listens;
+/// measured on DEV 2026-12-12 (v1.8.0 acceptance), where an hourly retry left
+/// `connections` off for the first hour after every deploy.
+const CAPABILITY_RETRY: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+];
+
+/// How long to wait before the next capability check.
+pub(crate) fn next_capability_check(succeeded: bool, consecutive_failures: usize) -> Duration {
+    if succeeded {
+        return CAPABILITY_REFRESH;
+    }
+    let i = consecutive_failures
+        .saturating_sub(1)
+        .min(CAPABILITY_RETRY.len() - 1);
+    CAPABILITY_RETRY[i]
+}
+
 /// `…/api/agent-turns` → `…/api/version` (unauthenticated on ENGRAM).
 pub(crate) fn version_url(endpoint: &str) -> String {
     let base = endpoint.trim_end_matches('/');
@@ -429,6 +452,7 @@ async fn watch_capabilities(
         }
     };
     let mut first = true;
+    let mut failures = 0usize;
     loop {
         // Open on ENGRAM; signed through the gateway, which accepts nothing unsigned.
         let mut req = http.get(&url);
@@ -464,7 +488,8 @@ async fn watch_capabilities(
             }
         }
         first = false;
-        tokio::time::sleep(CAPABILITY_REFRESH).await;
+        failures = if body.is_some() { 0 } else { failures + 1 };
+        tokio::time::sleep(next_capability_check(body.is_some(), failures)).await;
     }
 }
 
@@ -599,6 +624,19 @@ fn log_disposition(turn: &str, d: &Disposition, status: u16, body: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_capability_check_retries_soon_and_a_good_one_waits_the_hour() {
+        use super::next_capability_check as next;
+        assert_eq!(next(true, 0), Duration::from_secs(3600));
+        assert_eq!(next(false, 1), Duration::from_secs(5));
+        assert_eq!(next(false, 2), Duration::from_secs(15));
+        assert_eq!(next(false, 3), Duration::from_secs(60));
+        assert_eq!(next(false, 4), Duration::from_secs(300));
+        assert_eq!(next(false, 50), Duration::from_secs(300));
+        // Never the hour while failing: that is the defect this replaces.
+        assert!((1..100).all(|n| next(false, n) < Duration::from_secs(3600)));
+    }
+
     use super::*;
 
     #[test]
