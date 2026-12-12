@@ -725,6 +725,11 @@ impl NormalListenerIngress {
         if engram_skill::announcement_possible() {
             tokio::spawn(engram_skill::maybe_announce(channel_id));
         }
+        // v1.8.0 B6: the same once-per-room note for connections a skill needs
+        // that have no usable token. Same guard: the healthy case spawns nothing.
+        if engram_connections::announcement_possible() {
+            tokio::spawn(engram_connections::maybe_announce(channel_id));
+        }
         // Item 5 / D20: the project requires an assigned skill and this agent
         // has none, so it takes no tasks -- and does NOT exit. Enforced here
         // because this is the one place a wake becomes a turn; `decide()` has
@@ -3661,6 +3666,28 @@ async fn run_harness(
                                     // its skill because the coder was rung.
                                     event_mentions_agent(&peeked.event, &pubkey_hex)
                                 });
+                                // v1.8.0 B7: the connection doorbell, consumed
+                                // below the model on the same three conditions,
+                                // keyed on action.tools (not the kind), so the
+                                // owner's copies still reach the model.
+                                let connection_doorbell = engram_connections::connection_doorbell_from_adapter(
+                                    pin,
+                                    author,
+                                    &peeked.event.content,
+                                )
+                                .filter(|_| event_mentions_agent(&peeked.event, &pubkey_hex));
+                                if let Some(cd) = connection_doorbell {
+                                    let event_id = peeked.event.id.to_hex();
+                                    let rest_client = ctx.rest_client.clone();
+                                    tokio::spawn(async move {
+                                        if let Some(emoji) =
+                                            engram_connections::handle_connection_doorbell(&cd).await
+                                        {
+                                            pool::reaction_add(&rest_client, &event_id, emoji).await;
+                                        }
+                                    });
+                                    continue;
+                                }
                                 if let Some(doorbell) = doorbell {
                                     let event_id = peeked.event.id.to_hex();
                                     let rest_client = ctx.rest_client.clone();

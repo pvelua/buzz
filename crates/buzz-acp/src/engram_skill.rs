@@ -3052,6 +3052,38 @@ pub fn record_announcer(publisher: crate::relay::RelayEventPublisher, keys: nost
 /// Never returns an error: a failed announcement must not cost the turn the
 /// agent was woken for. It logs, because an announcement that cannot be posted
 /// is exactly the condition an operator needs to know about.
+/// v1.8.0 B6: post a short operational notice to `channel_id` with the agent's
+/// own key, no thread and no mentions (guard 4), through the same announcer the
+/// skill-state notes use. `kind` labels the log line only.
+pub async fn post_notice(channel_id: uuid::Uuid, body: &str, kind: &str) {
+    let Some(announcer) = ANNOUNCER.get() else {
+        tracing::warn!(channel = %channel_id, kind, "notice decided but no announcer is registered; nothing was posted");
+        return;
+    };
+    let built = match buzz_sdk::build_message(channel_id, body, None, &[], false, &[], &[]) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, kind, "could not build the notice");
+            return;
+        }
+    };
+    match built.sign_with_keys(&announcer.keys) {
+        Ok(signed) => match announcer.publisher.publish_event(signed).await {
+            Ok(_) => tracing::info!(channel = %channel_id, kind, "notice posted"),
+            Err(e) => tracing::warn!(error = %e, kind, "could not publish the notice"),
+        },
+        Err(e) => tracing::warn!(error = %e, kind, "could not sign the notice"),
+    }
+}
+
+/// v1.8.0 B7: a change to the agent's CONNECTION set must also start a fresh
+/// session at the next message (seam v1.23 §6: D4, extended from "installed
+/// skill changed" to "connection set changed"). Bumping the same counter the
+/// pool already compares reuses that tested path rather than adding a second.
+pub fn bump_session_generation() {
+    SKILL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 pub async fn maybe_announce(channel_id: uuid::Uuid) {
     let Some(a) = announcement_for(&channel_id.to_string()) else {
         return;

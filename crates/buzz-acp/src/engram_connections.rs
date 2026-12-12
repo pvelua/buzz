@@ -152,6 +152,216 @@ pub fn note_unbound(unbound: &[Unbound]) {
     *cur = unbound.to_vec();
 }
 
+/// The connections a skill requires that are currently unusable (B6).
+pub fn current_unbound() -> Vec<Unbound> {
+    UNBOUND.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// ── B6: degraded mode (seam v1.23 §3) ───────────────────────────────────
+//
+// A required connection with no usable token is announced in each room the
+// agent is woken in, ONCE per change, and the model is told not to attempt the
+// work that needs it. The connection is also simply absent from the session, so
+// its tools do not exist for the model -- the note is what turns a confusing
+// "no such tool" into a clear "cannot until a token is bound".
+
+/// What each room was last told, as an order-free signature of the unbound set.
+static TOLD: LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub fn signature(unbound: &[Unbound]) -> String {
+    let mut parts: Vec<String> = unbound
+        .iter()
+        .map(|u| format!("{}:{}", u.slug, u.reason))
+        .collect();
+    parts.sort();
+    parts.join(",")
+}
+
+/// What to post in a room: `Some(body)` when the room has not been told about
+/// the current unbound set, or was told and it has since cleared.
+pub fn decide_notice(current: &[Unbound], told: Option<&str>) -> Option<String> {
+    let sig = signature(current);
+    match (current.is_empty(), told) {
+        (false, Some(t)) if t == sig => None,
+        (false, _) => Some(notice_body(current)),
+        (true, Some(_)) => Some(
+            "⚠️ The note above no longer applies: every connection my skill needs now has a token."
+                .to_string(),
+        ),
+        (true, None) => None,
+    }
+}
+
+pub fn notice_body(unbound: &[Unbound]) -> String {
+    let list = unbound
+        .iter()
+        .map(|u| {
+            let by = if u.required_by.is_empty() {
+                String::new()
+            } else {
+                format!(", needed by {}", u.required_by.join(", "))
+            };
+            format!("`{}` ({}{})", u.slug, u.reason.replace('_', " "), by)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "⚠️ My skill needs connections I cannot use yet: {list}. I will not attempt work that needs them; \
+         everything else works as usual. They come back automatically once a token is bound in ENGRAM."
+    )
+}
+
+/// The cheap pre-check the inbound path runs on every accepted event.
+pub fn announcement_possible() -> bool {
+    !UNBOUND.lock().map(|u| u.is_empty()).unwrap_or(true)
+        || !TOLD.lock().map(|t| t.is_empty()).unwrap_or(true)
+}
+
+/// Decide against the process-wide state and record what was said.
+pub fn announcement_for(channel: &str) -> Option<String> {
+    let current = current_unbound();
+    let mut told = TOLD.lock().ok()?;
+    let body = decide_notice(&current, told.get(channel).map(String::as_str))?;
+    if current.is_empty() {
+        told.remove(channel);
+    } else {
+        told.insert(channel.to_string(), signature(&current));
+    }
+    Some(body)
+}
+
+pub async fn maybe_announce(channel_id: uuid::Uuid) {
+    if let Some(body) = announcement_for(&channel_id.to_string()) {
+        crate::engram_skill::post_notice(channel_id, &body, "connections").await;
+    }
+}
+
+/// A line for the session's system prompt naming what is missing (B6).
+pub fn model_note(unbound: &[Unbound]) -> Option<String> {
+    if unbound.is_empty() {
+        return None;
+    }
+    let slugs = unbound
+        .iter()
+        .map(|u| format!("`{}`", u.slug))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Connections your skill requires are not available in this session: {slugs} (no usable token). \
+         Do not attempt work that needs them, and do not look for another way to reach those services. \
+         Say plainly that it cannot be done until the agent's owner binds a token, and continue with \
+         everything else."
+    ))
+}
+
+// ── B7: the connection doorbell (seam v1.23 §6) ─────────────────────────
+//
+// Recognised like a skill doorbell (author = the pinned seam key, `p`-tags this
+// agent) and keyed on `action.tools` naming `get_assigned_connections`, NEVER on
+// the kind alone: the owner's copies are the same kind but name
+// `list_connection_bindings`, and must reach the model (ENGRAM Lead's B7 note;
+// otherwise an agent that owns a sub-agent would swallow token-change and
+// expiry warnings).
+
+const CONNECTION_DOORBELL_TOOL: &str = "get_assigned_connections";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionDoorbell {
+    pub project: Option<String>,
+}
+
+pub fn read_connection_doorbell(body: &str) -> Option<ConnectionDoorbell> {
+    for line in body.lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let names_the_tool = value
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|t| t.as_str() == Some(CONNECTION_DOORBELL_TOOL))
+            });
+        if names_the_tool {
+            return Some(ConnectionDoorbell {
+                project: value
+                    .get("args")
+                    .and_then(|a| a.get("project"))
+                    .and_then(|p| p.as_str())
+                    .map(str::to_string),
+            });
+        }
+    }
+    None
+}
+
+pub fn connection_doorbell_from_adapter(
+    seam_pubkey: &str,
+    author_hex: &str,
+    body: &str,
+) -> Option<ConnectionDoorbell> {
+    if !author_hex.eq_ignore_ascii_case(seam_pubkey) {
+        return None;
+    }
+    read_connection_doorbell(body)
+}
+
+/// The last connection set seen (registered + unbound), to tell a change.
+/// (sorted registered slugs, unbound signature).
+type SetKey = (Vec<String>, String);
+
+static LAST_SET: LazyLock<std::sync::Mutex<Option<SetKey>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Whether `(registered, unbound)` differs from the last set seen; records it.
+pub fn record_set(registered: &[String], unbound: &[Unbound]) -> bool {
+    let mut sorted = registered.to_vec();
+    sorted.sort();
+    let next = (sorted, signature(unbound));
+    let mut last = LAST_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = last.as_ref() != Some(&next);
+    *last = Some(next);
+    changed
+}
+
+/// Refetch on a doorbell; on a change, start a fresh session at the next
+/// message. Returns the receipt: 🔌 refetched and nothing unbound, ⚠️ something
+/// is unbound or the refetch failed, `None` when connections are not in use.
+pub async fn handle_connection_doorbell(doorbell: &ConnectionDoorbell) -> Option<&'static str> {
+    let gateway = crate::engram_gateway::installed().ok().flatten()?;
+    let project = gateway.project()?.to_string();
+    if doorbell.project.as_deref().is_some_and(|p| p != project) {
+        tracing::warn!(target: "engram::connections", named = ?doorbell.project, %project,
+            "connection doorbell names another project; not acting on it");
+        return None;
+    }
+    match fetch(&gateway, &project).await {
+        Ok(ConnectionSet::Ok {
+            registered,
+            unbound,
+        }) => {
+            if record_set(&registered, &unbound) {
+                crate::engram_skill::bump_session_generation();
+                tracing::info!(target: "engram::connections", connections = ?registered, unbound = unbound.len(),
+                    "engram connections: doorbell refetch changed the set; next message starts a fresh session");
+            }
+            note_unbound(&unbound);
+            Some(if unbound.is_empty() { "🔌" } else { "⚠️" })
+        }
+        Ok(ConnectionSet::Disabled) => None,
+        Err(why) => {
+            tracing::warn!(target: "engram::connections", "engram connections: doorbell refetch failed ({why})");
+            Some("⚠️")
+        }
+    }
+}
+
 /// Ask ENGRAM, through the gateway as this agent, for its connections in `project`.
 pub async fn fetch(
     gateway: &crate::engram_gateway::GatewayConfig,
@@ -235,6 +445,92 @@ mod tests {
                 unbound: vec![]
             }
         );
+    }
+
+    fn unbound(slug: &str) -> Unbound {
+        Unbound {
+            slug: slug.into(),
+            reason: "not_bound".into(),
+            required_by: vec!["buzz-coder".into()],
+        }
+    }
+
+    #[test]
+    fn a_room_is_told_once_per_change_and_on_recovery() {
+        let set = vec![unbound("github")];
+        let body = decide_notice(&set, None).expect("first time: tell the room");
+        assert!(
+            body.contains("`github`") && body.contains("not bound") && body.contains("buzz-coder")
+        );
+        assert_eq!(
+            decide_notice(&set, Some(&signature(&set))),
+            None,
+            "same set: silence"
+        );
+        assert!(
+            decide_notice(&[unbound("tavily")], Some(&signature(&set))).is_some(),
+            "a different set is news"
+        );
+        let rec = decide_notice(&[], Some(&signature(&set)))
+            .expect("cleared after telling: close the loop");
+        assert!(rec.contains("no longer applies"));
+        assert_eq!(
+            decide_notice(&[], None),
+            None,
+            "healthy and never told: nothing"
+        );
+    }
+
+    #[test]
+    fn the_model_is_told_only_when_something_is_missing() {
+        assert_eq!(model_note(&[]), None);
+        let note = model_note(&[unbound("github")]).unwrap();
+        assert!(note.contains("`github`") && note.contains("Do not attempt"));
+    }
+
+    const AGENT_DOORBELL: &str = "Your connections in Tutorial 11 changed\n\
+        {\"kind\":\"connection\",\"id\":\"c1\"}\n\
+        {\"args\":{\"project\":\"project:b5cb944650f21b76\"},\"tools\":[\"get_assigned_connections\"]}";
+    const OWNER_DOORBELL: &str = "A token for BE Coder on github was set in Tutorial 11\n\
+        {\"args\":{\"agent\":\"user_067\"},\"tools\":[\"list_connection_bindings\"]}";
+
+    #[test]
+    fn the_agent_copy_is_recognised_by_its_action_tool() {
+        assert_eq!(
+            read_connection_doorbell(AGENT_DOORBELL),
+            Some(ConnectionDoorbell {
+                project: Some("project:b5cb944650f21b76".into())
+            })
+        );
+    }
+
+    #[test]
+    fn the_owner_copy_is_not_consumed_it_must_reach_the_model() {
+        // Same kind, different action: keyed on action.tools, never on the kind.
+        assert_eq!(read_connection_doorbell(OWNER_DOORBELL), None);
+    }
+
+    #[test]
+    fn only_the_pinned_seam_key_can_trigger_a_refetch() {
+        let seam = "9b98716b4c9f8577";
+        assert!(
+            connection_doorbell_from_adapter(seam, "9B98716B4C9F8577", AGENT_DOORBELL).is_some()
+        );
+        assert_eq!(
+            connection_doorbell_from_adapter(seam, "7f44d027", AGENT_DOORBELL),
+            None,
+            "a peer posting the same JSON"
+        );
+    }
+
+    #[test]
+    fn record_set_reports_a_change_only_when_the_set_changes() {
+        assert!(record_set(&["tavily".into(), "github".into()], &[]));
+        assert!(
+            !record_set(&["github".into(), "tavily".into()], &[]),
+            "same set, other order"
+        );
+        assert!(record_set(&["github".into()], &[unbound("tavily")]));
     }
 
     #[test]

@@ -1599,7 +1599,7 @@ async fn create_session_and_apply_model(
              move the bootstrap to turn start."
         );
     }
-    let combined_system_prompt = with_assigned_skill(
+    let mut combined_system_prompt = with_assigned_skill(
         with_self_assessment(
             with_canvas(
                 with_huddle_instructions(
@@ -1686,7 +1686,17 @@ async fn create_session_and_apply_model(
                                 unbound = unbound.len(),
                                 "engram connections: session started with its registered connections"
                             );
+                            crate::engram_connections::record_set(&registered, &unbound);
                             crate::engram_connections::note_unbound(&unbound);
+                            // B6: tell the model what is missing, so a request
+                            // that needs it gets a clear refusal, not a hunt.
+                            if let Some(note) = crate::engram_connections::model_note(&unbound) {
+                                combined_system_prompt =
+                                    Some(match combined_system_prompt.take() {
+                                        Some(p) => format!("{p}\n\n{note}"),
+                                        None => note,
+                                    });
+                            }
                         }
                         Ok(crate::engram_connections::ConnectionSet::Disabled) => {}
                         Err(why) => tracing::warn!(
