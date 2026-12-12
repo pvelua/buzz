@@ -533,6 +533,36 @@ mod tests {
         assert!(record_set(&["github".into()], &[unbound("tavily")]));
     }
 
+    /// ENGRAM Lead's as-built answer, verbatim in shape (2026-12-12, event 664328cf).
+    const AS_BUILT: &str = r#"{"status": "ok", "project_id": "project:b5cb944650f21b76", "agent_user_id": "user_067",
+     "connections": [
+       {"slug": "engram", "built_in": true, "allowed_tools": null},
+       {"slug": "github", "connection_id": "conn_1", "url": "https://api.githubcopilot.com/mcp/", "binding_id": "bind_1",
+        "binding_level": "project", "acts_as": "owner", "expires_at": null,
+        "allowed_tools": ["create_issue", "get_file_contents"]}],
+     "unbound": [{"slug": "jira", "reason": "not_bound",
+                  "required_by": [{"chain_id": "c1", "name": "coder"}]}],
+     "resolved_at": "2026-12-12T14:47:16.787835Z"}"#;
+
+    #[test]
+    fn the_as_built_answer_is_read() {
+        assert_eq!(
+            interpret(AS_BUILT).unwrap(),
+            ConnectionSet::Ok {
+                registered: vec!["github".into()],
+                unbound: vec![Unbound {
+                    slug: "jira".into(),
+                    reason: "not_bound".into(),
+                    required_by: vec!["coder".into()]
+                }],
+            }
+        );
+        assert_eq!(
+            interpret(r#"{"status": "connections_disabled", "project_id": "project:x"}"#).unwrap(),
+            ConnectionSet::Disabled
+        );
+    }
+
     #[test]
     fn an_unknown_status_or_bad_json_is_an_error_not_an_empty_set() {
         assert!(interpret(r#"{"status":"weird"}"#).is_err());
