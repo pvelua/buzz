@@ -38,6 +38,11 @@ const MINT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct GatewayConfig {
     base: String,
     keys: Keys,
+    /// v1.8.0 B4: the session's ENGRAM project (`ENGRAM_PROJECT`), sent when a
+    /// session token is minted so the gateway signs it into the token; the agent
+    /// cannot change it mid-session (seam v1.23 §3 and §5). `None` mints a token
+    /// without one, which is what every harness before v1.8.0 did.
+    project: Option<String>,
 }
 
 impl std::fmt::Debug for GatewayConfig {
@@ -46,6 +51,7 @@ impl std::fmt::Debug for GatewayConfig {
         f.debug_struct("GatewayConfig")
             .field("base", &self.base)
             .field("pubkey", &self.keys.public_key().to_hex())
+            .field("project", &self.project)
             .finish()
     }
 }
@@ -81,9 +87,13 @@ impl GatewayConfig {
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err(format!("MCP_GATEWAY_URL {raw:?} is not an http(s) URL"));
         }
+        let project = get("ENGRAM_PROJECT")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         Ok(Some(Self {
             base: raw.trim_end_matches('/').to_string(),
             keys: keys.clone(),
+            project,
         }))
     }
 
@@ -132,12 +142,21 @@ impl GatewayConfig {
         ))
     }
 
+    /// The mint request's body: the session id and, from v1.8.0 (B4), the
+    /// project. An older gateway ignores the extra field.
+    pub fn mint_body(&self, sid: &str) -> Result<Vec<u8>, String> {
+        let mut body = serde_json::json!({ "sid": sid });
+        if let Some(project) = &self.project {
+            body["project"] = serde_json::Value::String(project.clone());
+        }
+        serde_json::to_vec(&body).map_err(|e| format!("mint body: {e}"))
+    }
+
     /// Mint a session token for one Goose session. `sid` is opaque to the
     /// gateway (≤128 printable, no spaces) and lands in its audit log.
     pub async fn mint(&self, sid: &str) -> Result<SessionToken, String> {
         let url = format!("{}/v1/session-token", self.base);
-        let body = serde_json::to_vec(&serde_json::json!({ "sid": sid }))
-            .map_err(|e| format!("mint body: {e}"))?;
+        let body = self.mint_body(sid)?;
         let auth = self.nip98_header("POST", &url, Some(&body))?;
         let http = reqwest::Client::builder()
             .timeout(MINT_TIMEOUT)
@@ -299,6 +318,44 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
+        }
+    }
+
+    // ── v1.8.0 B4: the session token carries the project ────────────────
+
+    #[test]
+    fn mint_body_carries_the_project_when_configured() {
+        let g = GatewayConfig::from_lookup(
+            lookup(&[
+                ("ENGRAM_VIA_GATEWAY", "1"),
+                ("ENGRAM_PROJECT", " project:b5cb944650f21b76 "),
+            ]),
+            &keys(),
+        )
+        .unwrap()
+        .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&g.mint_body("chan:abc").unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"sid": "chan:abc", "project": "project:b5cb944650f21b76"}),
+            "trimmed, and sent alongside the sid"
+        );
+    }
+
+    #[test]
+    fn mint_body_without_a_project_is_exactly_the_v1_7_body() {
+        // Control: an agent with no ENGRAM_PROJECT (or an empty one) mints as before.
+        for env in [
+            vec![("ENGRAM_VIA_GATEWAY", "1")],
+            vec![("ENGRAM_VIA_GATEWAY", "1"), ("ENGRAM_PROJECT", "  ")],
+        ] {
+            let g = GatewayConfig::from_lookup(lookup(&env), &keys())
+                .unwrap()
+                .unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&g.mint_body("chan:abc").unwrap()).unwrap();
+            assert_eq!(body, serde_json::json!({"sid": "chan:abc"}));
         }
     }
 
