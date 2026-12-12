@@ -6,6 +6,7 @@ mod git_runtime_tests;
 
 mod acp;
 mod config;
+mod engram_connections;
 mod engram_fetch;
 mod engram_gateway;
 // B2 item 6: the writer is complete and tested, but nothing calls it until the

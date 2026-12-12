@@ -1252,6 +1252,45 @@ pub fn interpret_envelope(envelope: &serde_json::Value) -> Fetched {
     interpret_payload(text)
 }
 
+/// The text block of a `tools/call` result, or the tool's error. Shared by
+/// `call_tool` (v1.8.0); `interpret_envelope` keeps its own richer reading.
+pub fn tool_result_text(envelope: &serde_json::Value) -> Result<String, String> {
+    if let Some(err) = envelope.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("JSON-RPC error");
+        return Err(match error_code(msg) {
+            Some(code) => format!("[{code}]"),
+            None => msg.to_string(),
+        });
+    }
+    let result = envelope.get("result").ok_or("response carried no result")?;
+    let text = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .and_then(|blocks| {
+            blocks.iter().find_map(|b| {
+                (b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .then(|| b.get("text").and_then(|t| t.as_str()))
+                    .flatten()
+            })
+        })
+        .ok_or("tool result carried no text block")?;
+    let is_error = result
+        .get("isError")
+        .or_else(|| result.get("is_error"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_error {
+        return Err(match error_code(text) {
+            Some(code) => format!("[{code}]"),
+            None => text.to_string(),
+        });
+    }
+    Ok(text.to_string())
+}
+
 /// The three HTTP calls: `initialize`, `notifications/initialized`,
 /// `tools/call`. One short-lived MCP session per fetch — a session held open
 /// across turns would be state we would have to reason about on reconnect, and
@@ -1324,6 +1363,41 @@ impl EngramSkillClient {
             return Err(format!("HTTP {status}: {snippet}"));
         }
         Ok(text)
+    }
+
+    /// v1.8.0: one ENGRAM tool call over a fresh MCP session (the same three
+    /// requests as `fetch`), returning the result's text block. A tool error
+    /// comes back as `Err("[code]")` when ENGRAM gives a bracketed code.
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<String, String> {
+        let mut session: Option<String> = None;
+        let init = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "buzz-acp", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        self.post(init.to_string(), &mut session)
+            .await
+            .map_err(|e| format!("initialize failed: {e}"))?;
+        let ready = serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        self.post(ready.to_string(), &mut session)
+            .await
+            .map_err(|e| format!("initialized notification failed: {e}"))?;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let raw = self
+            .post(call.to_string(), &mut session)
+            .await
+            .map_err(|e| format!("tools/call failed: {e}"))?;
+        tool_result_text(&extract_envelope(&raw)?)
     }
 
     /// Fetch this agent's assigned skill for `project`.

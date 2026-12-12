@@ -1657,14 +1657,46 @@ async fn create_session_and_apply_model(
                 expires_at = token.expires_at,
                 "engram via gateway: session token minted"
             );
-            (
-                vec![crate::acp::HttpMcpServer::bearer(
-                    crate::engram_gateway::ENGRAM_SLUG,
-                    gateway.mcp_url(crate::engram_gateway::ENGRAM_SLUG),
-                    &token.token,
-                )],
-                Some(token.expires_at),
-            )
+            let mut servers = vec![crate::acp::HttpMcpServer::bearer(
+                crate::engram_gateway::ENGRAM_SLUG,
+                gateway.mcp_url(crate::engram_gateway::ENGRAM_SLUG),
+                &token.token,
+            )];
+            // v1.8.0 B5 (seam v1.23 §3): the agent's registered connections, each
+            // through the gateway with this session's token. Only while ENGRAM
+            // lists `connections`; any failure starts the session with `engram`
+            // alone and says why, because a lookup must never hold a session.
+            if crate::engram_connections::accepted() {
+                if let Some(project) = gateway.project() {
+                    match crate::engram_connections::fetch(&gateway, project).await {
+                        Ok(crate::engram_connections::ConnectionSet::Ok {
+                            registered,
+                            unbound,
+                        }) => {
+                            for slug in &registered {
+                                servers.push(crate::acp::HttpMcpServer::bearer(
+                                    slug,
+                                    gateway.mcp_url(slug),
+                                    &token.token,
+                                ));
+                            }
+                            tracing::info!(
+                                target: "pool::session",
+                                connections = ?registered,
+                                unbound = unbound.len(),
+                                "engram connections: session started with its registered connections"
+                            );
+                            crate::engram_connections::note_unbound(&unbound);
+                        }
+                        Ok(crate::engram_connections::ConnectionSet::Disabled) => {}
+                        Err(why) => tracing::warn!(
+                            target: "pool::session",
+                            "engram connections: lookup failed ({why}); this session has engram only"
+                        ),
+                    }
+                }
+            }
+            (servers, Some(token.expires_at))
         }
         Err(why) => {
             return Err(AcpError::Protocol(format!(

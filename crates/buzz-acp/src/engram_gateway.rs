@@ -101,6 +101,11 @@ impl GatewayConfig {
         &self.base
     }
 
+    /// v1.8.0: the session's ENGRAM project, when `ENGRAM_PROJECT` is set.
+    pub fn project(&self) -> Option<&str> {
+        self.project.as_deref()
+    }
+
     /// `<base>/mcp/<slug>/`
     pub fn mcp_url(&self, slug: &str) -> String {
         format!("{}/mcp/{slug}/", self.base)

@@ -353,6 +353,11 @@ impl Observation {
             vec![
                 (CAP_OUTCOME_SUPERSEDED, superseded_ok.clone()),
                 (CAP_TOOL_EXIT, tool_exit_ok.clone()),
+                // v1.8.0 B5: whether to ask ENGRAM for this agent's connections.
+                (
+                    crate::engram_connections::CAP_CONNECTIONS,
+                    crate::engram_connections::ACCEPTED.clone(),
+                ),
             ],
         ));
         Some(Self {
