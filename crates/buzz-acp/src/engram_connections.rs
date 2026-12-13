@@ -185,7 +185,7 @@ pub fn decide_notice(current: &[Unbound], told: Option<&str>) -> Option<String> 
         (false, Some(t)) if t == sig => None,
         (false, _) => Some(notice_body(current)),
         (true, Some(_)) => Some(
-            "⚠️ The note above no longer applies: every connection my skill needs now has a token."
+            "✅ The note above no longer applies: every connection my skill needs now has a token."
                 .to_string(),
         ),
         (true, None) => None,
@@ -496,6 +496,8 @@ mod tests {
         let rec = decide_notice(&[], Some(&signature(&set)))
             .expect("cleared after telling: close the loop");
         assert!(rec.contains("no longer applies"));
+        // Good news must not wear the warning sign (DEV, 2026-12-13).
+        assert!(!rec.starts_with("⚠️"), "{rec}");
         assert_eq!(
             decide_notice(&[], None),
             None,
