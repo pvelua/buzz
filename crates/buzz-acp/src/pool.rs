@@ -1721,7 +1721,15 @@ async fn create_session_and_apply_model(
                                     });
                             }
                         }
-                        Ok(crate::engram_connections::ConnectionSet::Disabled) => {}
+                        Ok(crate::engram_connections::ConnectionSet::Disabled) => {
+                            // Correct to start with `engram` alone, but say so: on
+                            // DEV 2026-12-13 ENGRAM briefly answered this while
+                            // listing `connections`, and a silent branch hid it.
+                            tracing::info!(
+                                "engram connections: ENGRAM answered connections_disabled; \
+                                 session starts with engram only"
+                            );
+                        }
                         Err(why) => tracing::warn!(
                             target: "pool::session",
                             "engram connections: lookup failed ({why}); this session has engram only"
