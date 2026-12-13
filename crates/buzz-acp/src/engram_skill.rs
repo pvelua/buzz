@@ -512,7 +512,6 @@ impl SkillMd {
             // remove the retired copy must not be reported as a write failure.
             if let Err(e) = fs::remove_dir_all(&retired) {
                 tracing::warn!(
-                    target: "engram::skill",
                     "installed {} but could not remove {}: {e}",
                     target.display(),
                     retired.display()

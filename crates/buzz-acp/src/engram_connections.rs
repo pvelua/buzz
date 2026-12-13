@@ -87,7 +87,7 @@ pub fn interpret(text: &str) -> Result<ConnectionSet, String> {
             continue; // the session always has engram, through its own entry
         }
         if !slug_ok(slug) {
-            tracing::warn!(target: "engram::connections", slug, "ignoring a connection with an invalid slug");
+            tracing::warn!(slug, "ignoring a connection with an invalid slug");
             continue;
         }
         if !registered.iter().any(|s: &String| s == slug) {
@@ -139,7 +139,6 @@ pub fn note_unbound(unbound: &[Unbound]) {
     }
     for u in unbound {
         tracing::warn!(
-            target: "engram::connections",
             slug = %u.slug,
             reason = %u.reason,
             required_by = ?u.required_by,
@@ -147,7 +146,7 @@ pub fn note_unbound(unbound: &[Unbound]) {
         );
     }
     if unbound.is_empty() && !cur.is_empty() {
-        tracing::info!(target: "engram::connections", "engram connections: every required connection is bound again");
+        tracing::info!("engram connections: every required connection is bound again");
     }
     *cur = unbound.to_vec();
 }
@@ -337,7 +336,7 @@ pub async fn handle_connection_doorbell(doorbell: &ConnectionDoorbell) -> Option
     let gateway = crate::engram_gateway::installed().ok().flatten()?;
     let project = gateway.project()?.to_string();
     if doorbell.project.as_deref().is_some_and(|p| p != project) {
-        tracing::warn!(target: "engram::connections", named = ?doorbell.project, %project,
+        tracing::warn!(named = ?doorbell.project, %project,
             "connection doorbell names another project; not acting on it");
         return None;
     }
@@ -348,7 +347,7 @@ pub async fn handle_connection_doorbell(doorbell: &ConnectionDoorbell) -> Option
         }) => {
             if record_set(&registered, &unbound) {
                 crate::engram_skill::bump_session_generation();
-                tracing::info!(target: "engram::connections", connections = ?registered, unbound = unbound.len(),
+                tracing::info!(connections = ?registered, unbound = unbound.len(),
                     "engram connections: doorbell refetch changed the set; next message starts a fresh session");
             }
             note_unbound(&unbound);
@@ -356,7 +355,7 @@ pub async fn handle_connection_doorbell(doorbell: &ConnectionDoorbell) -> Option
         }
         Ok(ConnectionSet::Disabled) => None,
         Err(why) => {
-            tracing::warn!(target: "engram::connections", "engram connections: doorbell refetch failed ({why})");
+            tracing::warn!("engram connections: doorbell refetch failed ({why})");
             Some("⚠️")
         }
     }
