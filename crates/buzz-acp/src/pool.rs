@@ -1666,6 +1666,16 @@ async fn create_session_and_apply_model(
             // through the gateway with this session's token. Only while ENGRAM
             // lists `connections`; any failure starts the session with `engram`
             // alone and says why, because a lookup must never hold a session.
+            // The session's ENGRAM project, for the model (agreed 2026-12-13).
+            if let Some(note) = gateway
+                .project()
+                .and_then(crate::engram_connections::project_note)
+            {
+                combined_system_prompt = Some(match combined_system_prompt.take() {
+                    Some(p) => format!("{p}\n\n{note}"),
+                    None => note,
+                });
+            }
             if crate::engram_connections::accepted() {
                 if let Some(project) = gateway.project() {
                     match crate::engram_connections::fetch(&gateway, project).await {
@@ -1680,14 +1690,27 @@ async fn create_session_and_apply_model(
                                     &token.token,
                                 ));
                             }
+                            // No custom target: the agents log `buzz_acp=info`.
                             tracing::info!(
-                                target: "pool::session",
                                 connections = ?registered,
                                 unbound = unbound.len(),
                                 "engram connections: session started with its registered connections"
                             );
                             crate::engram_connections::record_set(&registered, &unbound);
                             crate::engram_connections::note_unbound(&unbound);
+                            // B6: announce HERE as well as on inbound messages.
+                            // The inbound hook runs before the session exists,
+                            // so in a freshly started agent the first message
+                            // found nothing to announce (measured on DEV
+                            // 2026-12-13). `announcement_for` keeps it to once
+                            // per change per channel, whichever path gets there.
+                            if let Some(channel_id) = channel.scope.map(SessionScope::channel_id) {
+                                if crate::engram_connections::announcement_possible() {
+                                    tokio::spawn(crate::engram_connections::maybe_announce(
+                                        channel_id,
+                                    ));
+                                }
+                            }
                             // B6: tell the model what is missing, so a request
                             // that needs it gets a clear refusal, not a hunt.
                             if let Some(note) = crate::engram_connections::model_note(&unbound) {

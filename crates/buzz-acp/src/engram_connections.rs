@@ -236,6 +236,19 @@ pub async fn maybe_announce(channel_id: uuid::Uuid) {
     }
 }
 
+/// A line for the session's system prompt naming its ENGRAM project (v1.8.0,
+/// agreed 2026-12-13). Without it the model guesses: on DEV it passed the Buzz
+/// channel's UUID as `project` and `get_assigned_connections` failed.
+pub fn project_note(project: &str) -> Option<String> {
+    if !project.starts_with("project:") {
+        return None;
+    }
+    Some(format!(
+        "Your ENGRAM project in this session is `{project}`. Pass it wherever an ENGRAM tool asks for a \
+         project. A Buzz channel id is not an ENGRAM project."
+    ))
+}
+
 /// A line for the session's system prompt naming what is missing (B6).
 pub fn model_note(unbound: &[Unbound]) -> Option<String> {
     if unbound.is_empty() {
@@ -382,6 +395,16 @@ pub async fn fetch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_project_note_names_an_engram_project_and_nothing_else() {
+        let n = project_note("project:b5cb944650f21b76").unwrap();
+        assert!(n.contains("`project:b5cb944650f21b76`"));
+        assert!(n.contains("not an ENGRAM project"));
+        // A channel UUID or an empty value must never be presented as the project.
+        assert_eq!(project_note("7dfc1946-10d3-4497-8080-94db7575fc70"), None);
+        assert_eq!(project_note(""), None);
+    }
+
     use super::*;
 
     /// The contract's own example (seam v1.23 §3), verbatim in shape.
